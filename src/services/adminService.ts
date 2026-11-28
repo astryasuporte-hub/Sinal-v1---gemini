@@ -900,8 +900,196 @@ export const adminService = {
         error: err?.message || 'Erro de rede ao consultar operação de briefings.',
       };
     }
-  }
+  },
+
+  /**
+   * Consulta telemetria detalhada da Notification Outbox (/api/admin/outbox-ops?mode=ops).
+   */
+  async getOutboxOperationsSnapshot(
+    runsLimit = 15,
+    sampleLimit = 20
+  ): Promise<{
+    success: boolean;
+    snapshot?: OutboxOpsSnapshotDto;
+    error?: string;
+  }> {
+    try {
+      const headers = await this.getAdminAuthHeaders();
+      const resp = await fetch(
+        `/api/admin/outbox-ops?mode=ops&runsLimit=${encodeURIComponent(String(runsLimit))}&sampleLimit=${encodeURIComponent(String(sampleLimit))}`,
+        {
+          method: 'GET',
+          headers,
+        }
+      );
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success || !data?.snapshot) {
+        return {
+          success: false,
+          error: data?.message || data?.error || `Falha ao consultar Notification Outbox (HTTP ${resp.status}).`,
+        };
+      }
+      return { success: true, snapshot: data.snapshot };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Erro de rede ao consultar Notification Outbox.',
+      };
+    }
+  },
+
+  /**
+   * Executa ações administrativas controladas na Notification Outbox (preview, discard_obsolete, replay, process).
+   */
+  async runOutboxAdminAction(payload: {
+    mode: 'preview' | 'discard_obsolete' | 'replay' | 'process';
+    dryRun?: boolean;
+    limit?: number;
+    maxBatches?: number;
+    maxAgeHours?: number;
+    includeDeadLetter?: boolean;
+    includeFailed?: boolean;
+    resetAttempts?: boolean;
+    reason?: string;
+  }): Promise<{
+    success: boolean;
+    result?: OutboxActionResultDto;
+    error?: string;
+  }> {
+    try {
+      const headers = await this.getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/outbox-ops', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        return {
+          success: false,
+          error: data?.message || data?.error || `Falha na ação da outbox (HTTP ${resp.status}).`,
+        };
+      }
+      return { success: true, result: data as OutboxActionResultDto };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Erro de rede ao acionar worker da outbox.',
+      };
+    }
+  },
 };
+
+export interface OutboxStatsDto {
+  pending: number;
+  processing: number;
+  failed: number;
+  deadLetter: number;
+  completed: number;
+  discarded: number;
+  staleProcessing?: number;
+  oldestPendingAgeHours?: number;
+}
+
+export interface OutboxRunEntryDto {
+  runId: string;
+  mode: string;
+  dryRun: boolean;
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  limit?: number;
+  maxBatches?: number;
+  batchesExecuted?: number;
+  claimed: number;
+  completed: number;
+  retried: number;
+  deadLettered: number;
+  discarded: number;
+  notificationsCreated: number;
+  duplicatesSkipped?: number;
+  preferencesSkipped?: number;
+  accessBlockedSkipped?: number;
+  floodCappedSkipped?: number;
+  partialFailuresCount?: number;
+  errorsCount: number;
+  errorSummary?: string | null;
+}
+
+export interface OutboxAttentionItemDto {
+  id: string;
+  eventId: string;
+  eventType: string;
+  status: string;
+  attempts: number;
+  maxAttempts: number;
+  staleRecoveryCount: number;
+  lastError?: string | null;
+  discardReason?: string | null;
+  nextRetryAt?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface OutboxOpsSnapshotDto {
+  summary: OutboxStatsDto;
+  recentRuns: OutboxRunEntryDto[];
+  attentionItems: OutboxAttentionItemDto[];
+}
+
+export interface OutboxPreviewItemDto {
+  id: string;
+  eventId: string;
+  eventType: string;
+  status: string;
+  attempts: number;
+  maxAttempts: number;
+  ageHours: number;
+  predictedOutcome: 'PROCESS' | 'DISCARD_OBSOLETE' | 'DEAD_LETTER_INVALID' | 'ERROR';
+  reason?: string;
+  targetedUsers: number;
+  estimatedDeliveries: number;
+  estimatedDuplicates: number;
+  estimatedSkippedByPreferences: number;
+  estimatedBlockedByAccess: number;
+  estimatedFloodCapped: number;
+}
+
+export interface OutboxActionResultDto {
+  success: boolean;
+  mode: 'preview' | 'discard_obsolete' | 'replay' | 'process';
+  dryRun: boolean;
+  claimed?: number;
+  completed?: number;
+  retried?: number;
+  deadLettered?: number;
+  discarded?: number;
+  notificationsCreated?: number;
+  duplicatesSkipped?: number;
+  preferencesSkipped?: number;
+  accessBlockedSkipped?: number;
+  floodCappedSkipped?: number;
+  partialFailuresCount?: number;
+  errors?: string[];
+  batchesExecuted?: number;
+  stoppedByTimeBudget?: boolean;
+  runRecorded?: boolean;
+  previewItems?: OutboxPreviewItemDto[];
+  discardResult?: {
+    dryRun: boolean;
+    maxAgeHours: number;
+    matchedCount: number;
+    discardedCount: number;
+    sampleIds: string[];
+  };
+  replayResult?: {
+    dryRun: boolean;
+    matchedCount: number;
+    requeuedCount: number;
+    sampleIds: string[];
+  };
+  statsAfter?: OutboxStatsDto;
+}
 
 export interface BriefingOpsSnapshotDto {
   generatedAt: string;
@@ -911,6 +1099,7 @@ export interface BriefingOpsSnapshotDto {
     resendWebhookSecretConfigured?: boolean;
     cronSecretConfigured: boolean;
     cronBriefingsEnabledInVercel: boolean;
+    outboxWorkerReady?: boolean;
     activeLocks: string[];
   };
   briefingsSummary: {
@@ -942,13 +1131,7 @@ export interface BriefingOpsSnapshotDto {
     bounced: number;
     retrying: number;
   };
-  outboxSummary?: {
-    pending: number;
-    processing: number;
-    failed: number;
-    deadLetter: number;
-    completed: number;
-  };
+  outboxSummary?: OutboxStatsDto;
   recentBriefings: Array<{
     id: string;
     userMask: string;

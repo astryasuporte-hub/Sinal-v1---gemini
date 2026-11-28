@@ -7,41 +7,88 @@ import React, { useEffect, useState, useCallback } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Archive,
   Bell,
   CheckCircle2,
   Clock,
+  Eye,
+  Inbox,
   Lock,
   Mail,
+  Play,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Users
 } from 'lucide-react';
-import { adminService, BriefingOpsSnapshotDto } from '../services/adminService';
+import {
+  adminService,
+  BriefingOpsSnapshotDto,
+  OutboxActionResultDto,
+  OutboxOpsSnapshotDto
+} from '../services/adminService';
 
 const STATUS_BADGE_MAP: Record<string, { label: string; cls: string }> = {
   READY: { label: 'READY', cls: 'bg-zinc-800 text-zinc-100 border-zinc-600' },
   SENT: { label: 'SENT', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' },
+  COMPLETED: { label: 'COMPLETED', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' },
+  PROCESS: { label: 'PROCESS', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' },
   FAILED: { label: 'FAILED', cls: 'bg-red-500/15 text-red-300 border-red-500/40' },
+  DEAD_LETTER: { label: 'DEAD_LETTER', cls: 'bg-red-500/20 text-red-200 border-red-500/50' },
+  DEAD_LETTER_INVALID: { label: 'INVALID', cls: 'bg-red-500/20 text-red-200 border-red-500/50' },
+  ERROR: { label: 'ERROR', cls: 'bg-red-500/20 text-red-200 border-red-500/50' },
   GENERATING: { label: 'GENERATING', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40' },
-  PENDING: { label: 'PENDING', cls: 'bg-zinc-900 text-zinc-400 border-zinc-700' },
+  PROCESSING: { label: 'PROCESSING', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40' },
+  PENDING: { label: 'PENDING', cls: 'bg-zinc-900 text-zinc-300 border-zinc-700' },
+  DISCARDED: { label: 'DISCARDED', cls: 'bg-zinc-900 text-zinc-400 border-zinc-700' },
+  DISCARD_OBSOLETE: { label: 'OBSOLETO', cls: 'bg-zinc-900 text-zinc-400 border-zinc-700' },
   CANCELED: { label: 'CANCELED', cls: 'bg-zinc-900 text-zinc-500 border-zinc-800' },
 };
 
+type PendingConfirmation =
+  | { type: 'discard_obsolete'; matchedCount: number; maxAgeHours: number }
+  | { type: 'replay'; matchedCount: number; limit: number }
+  | { type: 'process'; limit: number; maxAgeHours: number }
+  | null;
+
 export const AdminBriefingOpsPanel: React.FC = () => {
   const [snapshot, setSnapshot] = useState<BriefingOpsSnapshotDto | null>(null);
+  const [outboxOps, setOutboxOps] = useState<OutboxOpsSnapshotDto | null>(null);
+  const [outboxError, setOutboxError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const [actionLimit, setActionLimit] = useState<number>(10);
+  const [maxAgeHours, setMaxAgeHours] = useState<number>(72);
+  const [runningAction, setRunningAction] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionResult, setActionResult] = useState<OutboxActionResultDto | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation>(null);
 
   const loadSnapshot = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const res = await adminService.getBriefingOperationsSnapshot();
-    if (!res.success || !res.snapshot) {
-      setError(res.error || 'Não foi possível carregar os dados operacionais.');
+    setOutboxError(null);
+
+    const [briefingRes, outboxRes] = await Promise.all([
+      adminService.getBriefingOperationsSnapshot(),
+      adminService.getOutboxOperationsSnapshot(15, 20),
+    ]);
+
+    if (!briefingRes.success || !briefingRes.snapshot) {
+      setError(briefingRes.error || 'Não foi possível carregar os dados operacionais.');
       setLoading(false);
       return;
     }
-    setSnapshot(res.snapshot);
+
+    setSnapshot(briefingRes.snapshot);
+
+    if (outboxRes.success && outboxRes.snapshot) {
+      setOutboxOps(outboxRes.snapshot);
+    } else {
+      setOutboxError(outboxRes.error || 'Telemetria detalhada da outbox indisponível.');
+    }
+
     setLoading(false);
   }, []);
 
@@ -49,16 +96,68 @@ export const AdminBriefingOpsPanel: React.FC = () => {
     void loadSnapshot();
   }, [loadSnapshot]);
 
+  const executeOutboxAction = async (
+    label: string,
+    payload: Parameters<typeof adminService.runOutboxAdminAction>[0],
+    options?: { clearConfirm?: boolean; refreshAfter?: boolean }
+  ) => {
+    setRunningAction(label);
+    setActionError(null);
+    if (options?.clearConfirm) {
+      setPendingConfirm(null);
+    }
+
+    const res = await adminService.runOutboxAdminAction(payload);
+    setRunningAction(null);
+
+    if (!res.success || !res.result) {
+      setActionError(res.error || 'Falha ao executar ação administrativa na outbox.');
+      return;
+    }
+
+    setActionResult(res.result);
+
+    if (res.result.mode === 'discard_obsolete' && res.result.dryRun) {
+      const matched = Number(res.result.discardResult?.matchedCount || 0);
+      if (matched > 0) {
+        setPendingConfirm({
+          type: 'discard_obsolete',
+          matchedCount: matched,
+          maxAgeHours: res.result.discardResult?.maxAgeHours ?? maxAgeHours,
+        });
+      } else {
+        setPendingConfirm(null);
+      }
+    } else if (res.result.mode === 'replay' && res.result.dryRun) {
+      const matched = Number(res.result.replayResult?.matchedCount || 0);
+      if (matched > 0) {
+        setPendingConfirm({
+          type: 'replay',
+          matchedCount: matched,
+          limit: Math.min(25, actionLimit),
+        });
+      } else {
+        setPendingConfirm(null);
+      }
+    }
+
+    if (options?.refreshAfter) {
+      await loadSnapshot();
+    }
+  };
+
+  const outboxSummary = outboxOps?.summary || snapshot?.outboxSummary;
+
   return (
     <div className="p-4 sm:p-5 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#182136]">
         <div>
           <h3 className="text-sm sm:text-base font-bold text-white flex items-center gap-2">
             <Activity className="w-4 h-4 text-emerald-400 shrink-0" />
-            <span>Monitoramento Operacional — Briefings, Agendamento & Notificações</span>
+            <span>Monitoramento Operacional — Briefings, Outbox & Notificações</span>
           </h3>
           <p className="text-xs text-zinc-400 mt-0.5">
-            Histórico real de edições, falhas, horários elegíveis e alertas processados (sem exposição de e-mails ou PII).
+            Histórico real de edições, telemetria da Notification Outbox, execuções do worker e fila de atenção (sem PII).
           </p>
         </div>
 
@@ -126,7 +225,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
             <div className="p-3.5 rounded-xl bg-[#0a0e17] border border-[#182136] space-y-1">
               <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5 text-zinc-400" />
-                <span>Prontidão & Outbox</span>
+                <span>Prontidão do Ambiente</span>
               </div>
               <div className="flex flex-wrap gap-1.5 pt-1">
                 <span className={`text-[10px] font-mono px-2 py-0.5 rounded border ${snapshot.environment.resendConfigured ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30' : 'bg-amber-500/10 text-amber-300 border-amber-500/30'}`}>
@@ -139,23 +238,21 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                   {snapshot.environment.cronSecretConfigured ? 'CRON_SECRET OK' : 'SEM CRON_SECRET'}
                 </span>
               </div>
-              <div className="text-[10px] text-zinc-500 font-mono flex flex-wrap items-center gap-2 pt-0.5">
+              <div className="text-[10px] text-zinc-500 font-mono flex flex-wrap items-center gap-2 pt-0.5 tabular-nums">
                 <span className="inline-flex items-center gap-1">
                   <Lock className="w-3 h-3" />
                   <span>Locks: {snapshot.environment.activeLocks.length}</span>
                 </span>
-                {snapshot.outboxSummary && (
-                  <span>
-                    Outbox P:{snapshot.outboxSummary.pending} F:{snapshot.outboxSummary.failed} DL:{snapshot.outboxSummary.deadLetter}
-                  </span>
-                )}
+                <span>
+                  Worker: {snapshot.environment.outboxWorkerReady ? 'pronto' : 'aguardando CRON_SECRET'}
+                </span>
               </div>
             </div>
           </div>
 
           {/* Métricas de Entrega Resend & Próxima Janela de Execução */}
           {(snapshot.resendSummary || snapshot.schedulesSummary.nextMorningRunUtc) && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px] font-mono">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px] font-mono tabular-nums">
               {snapshot.resendSummary && (
                 <div className="px-3.5 py-2.5 rounded-xl bg-[#0a0e17] border border-[#182136] flex flex-wrap items-center justify-between gap-2 text-zinc-300">
                   <span className="text-zinc-400">Entregas Resend:</span>
@@ -179,6 +276,464 @@ export const AdminBriefingOpsPanel: React.FC = () => {
             </div>
           )}
 
+          {/* Painel Operacional da Notification Outbox (V2.5.1) */}
+          <div className="p-4 rounded-xl bg-[#0a0e17] border border-[#182136] space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-[#182136]">
+              <div>
+                <h4 className="text-xs sm:text-sm font-bold text-white flex items-center gap-2">
+                  <Inbox className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>Notification Outbox — Fila, Auditoria & Controles Seguros</span>
+                </h4>
+                <p className="text-[11px] text-zinc-400 mt-0.5">
+                  Ações iniciam em simulação (Dry-Run). Operações mutantes exigem confirmação explícita com limite por lote.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <label className="inline-flex items-center gap-1.5 text-zinc-400 font-mono">
+                  <span>Lote:</span>
+                  <select
+                    value={actionLimit}
+                    onChange={(e) => setActionLimit(Number(e.target.value) || 10)}
+                    className="bg-[#111625] border border-[#24304d] rounded-lg px-2 py-1 text-zinc-200 font-mono"
+                  >
+                    <option value={5}>5</option>
+                    <option value={10}>10</option>
+                    <option value={15}>15</option>
+                    <option value={25}>25</option>
+                  </select>
+                </label>
+
+                <label className="inline-flex items-center gap-1.5 text-zinc-400 font-mono">
+                  <span>Obsoletos &gt;</span>
+                  <select
+                    value={maxAgeHours}
+                    onChange={(e) => setMaxAgeHours(Number(e.target.value) || 72)}
+                    className="bg-[#111625] border border-[#24304d] rounded-lg px-2 py-1 text-zinc-200 font-mono"
+                  >
+                    <option value={24}>24h</option>
+                    <option value={48}>48h</option>
+                    <option value={72}>72h</option>
+                    <option value={120}>120h</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            {outboxError && (
+              <div className="p-2.5 rounded-lg bg-amber-950/30 border border-amber-800/40 text-[11px] text-amber-200 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>{outboxError}</span>
+              </div>
+            )}
+
+            {outboxSummary && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 font-mono tabular-nums">
+                <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
+                  <div className="text-[10px] text-zinc-400">Pendentes</div>
+                  <div className="text-base font-bold text-white">{outboxSummary.pending}</div>
+                  <div className="text-[10px] text-zinc-500">
+                    Mais antigo: {Number(outboxSummary.oldestPendingAgeHours ?? 0).toFixed(1)}h
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
+                  <div className="text-[10px] text-zinc-400">Processando</div>
+                  <div className="text-base font-bold text-amber-300">{outboxSummary.processing}</div>
+                  <div className="text-[10px] text-zinc-500">
+                    Expirados: {outboxSummary.staleProcessing ?? 0}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
+                  <div className="text-[10px] text-zinc-400">Concluídos</div>
+                  <div className="text-base font-bold text-emerald-300">{outboxSummary.completed}</div>
+                  <div className="text-[10px] text-zinc-500">Entregues/Ok</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
+                  <div className="text-[10px] text-zinc-400">Falhas (Retry)</div>
+                  <div className="text-base font-bold text-orange-300">{outboxSummary.failed}</div>
+                  <div className="text-[10px] text-zinc-500">Aguardando backoff</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
+                  <div className="text-[10px] text-zinc-400">Dead-Letter</div>
+                  <div className="text-base font-bold text-red-300">{outboxSummary.deadLetter}</div>
+                  <div className="text-[10px] text-zinc-500">Requer revisão</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
+                  <div className="text-[10px] text-zinc-400">Descartados</div>
+                  <div className="text-base font-bold text-zinc-300">{outboxSummary.discarded ?? 0}</div>
+                  <div className="text-[10px] text-zinc-500">Arquivados (auditável)</div>
+                </div>
+              </div>
+            )}
+
+            {/* Barra de Controles Seguros */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={Boolean(runningAction)}
+                onClick={() =>
+                  void executeOutboxAction(
+                    'preview',
+                    {
+                      mode: 'preview',
+                      dryRun: true,
+                      limit: actionLimit,
+                      maxAgeHours,
+                    },
+                    { clearConfirm: true }
+                  )
+                }
+                className="px-3 py-1.5 rounded-lg bg-[#141a2b] hover:bg-[#1b233a] border border-[#273454] text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+              >
+                <Eye className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{runningAction === 'preview' ? 'Simulando...' : 'Simular Preview (Dry-Run)'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(runningAction)}
+                onClick={() =>
+                  void executeOutboxAction(
+                    'discard_dry',
+                    {
+                      mode: 'discard_obsolete',
+                      dryRun: true,
+                      maxAgeHours,
+                      limit: 100,
+                    }
+                  )
+                }
+                className="px-3 py-1.5 rounded-lg bg-[#141a2b] hover:bg-[#1b233a] border border-[#273454] text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+              >
+                <Archive className="w-3.5 h-3.5 text-amber-400" />
+                <span>{runningAction === 'discard_dry' ? 'Auditando...' : 'Auditar Obsoletos (Dry-Run)'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(runningAction)}
+                onClick={() =>
+                  void executeOutboxAction(
+                    'replay_dry',
+                    {
+                      mode: 'replay',
+                      dryRun: true,
+                      includeFailed: true,
+                      includeDeadLetter: true,
+                      limit: Math.min(25, actionLimit),
+                    }
+                  )
+                }
+                className="px-3 py-1.5 rounded-lg bg-[#141a2b] hover:bg-[#1b233a] border border-[#273454] text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-sky-400" />
+                <span>{runningAction === 'replay_dry' ? 'Verificando...' : 'Simular Replay (Dry-Run)'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(runningAction)}
+                onClick={() =>
+                  setPendingConfirm({
+                    type: 'process',
+                    limit: Math.min(15, actionLimit),
+                    maxAgeHours,
+                  })
+                }
+                className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-xs font-medium text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5 text-emerald-300" />
+                <span>Preparar Lote Piloto</span>
+              </button>
+            </div>
+
+            {/* Banner de Confirmação Explícita antes de Mutação */}
+            {pendingConfirm && (
+              <div className="p-3 rounded-lg bg-amber-950/30 border border-amber-700/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="text-amber-100">
+                  {pendingConfirm.type === 'discard_obsolete' && (
+                    <span>
+                      Dry-run encontrou <strong>{pendingConfirm.matchedCount}</strong> item(ns) com mais de{' '}
+                      <strong>{pendingConfirm.maxAgeHours}h</strong>. Confirmar arquivamento seguro para{' '}
+                      <code className="font-mono">DISCARDED</code> (sem DELETE)?
+                    </span>
+                  )}
+                  {pendingConfirm.type === 'replay' && (
+                    <span>
+                      Dry-run encontrou <strong>{pendingConfirm.matchedCount}</strong> item(ns) elegíveis para replay (máx{' '}
+                      {pendingConfirm.limit}). Confirmar reenfileiramento?
+                    </span>
+                  )}
+                  {pendingConfirm.type === 'process' && (
+                    <span>
+                      Executar lote piloto controlado com no máximo <strong>{pendingConfirm.limit}</strong> item(ns) (1 lote,
+                      obsoletos &gt; {pendingConfirm.maxAgeHours}h arquivados e anti-flood ativo)?
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setPendingConfirm(null)}
+                    className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  {pendingConfirm.type === 'discard_obsolete' && (
+                    <button
+                      type="button"
+                      disabled={Boolean(runningAction)}
+                      onClick={() =>
+                        void executeOutboxAction(
+                          'discard_apply',
+                          {
+                            mode: 'discard_obsolete',
+                            dryRun: false,
+                            maxAgeHours: pendingConfirm.maxAgeHours,
+                            limit: 100,
+                          },
+                          { clearConfirm: true, refreshAfter: true }
+                        )
+                      }
+                      className="px-3 py-1 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      Confirmar Arquivamento
+                    </button>
+                  )}
+                  {pendingConfirm.type === 'replay' && (
+                    <button
+                      type="button"
+                      disabled={Boolean(runningAction)}
+                      onClick={() =>
+                        void executeOutboxAction(
+                          'replay_apply',
+                          {
+                            mode: 'replay',
+                            dryRun: false,
+                            includeFailed: true,
+                            includeDeadLetter: true,
+                            limit: pendingConfirm.limit,
+                          },
+                          { clearConfirm: true, refreshAfter: true }
+                        )
+                      }
+                      className="px-3 py-1 rounded bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      Confirmar Replay
+                    </button>
+                  )}
+                  {pendingConfirm.type === 'process' && (
+                    <button
+                      type="button"
+                      disabled={Boolean(runningAction)}
+                      onClick={() =>
+                        void executeOutboxAction(
+                          'process_apply',
+                          {
+                            mode: 'process',
+                            dryRun: false,
+                            limit: pendingConfirm.limit,
+                            maxBatches: 1,
+                            maxAgeHours: pendingConfirm.maxAgeHours,
+                          },
+                          { clearConfirm: true, refreshAfter: true }
+                        )
+                      }
+                      className="px-3 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      Confirmar Lote Piloto
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {actionError && (
+              <div className="p-2.5 rounded-lg bg-red-950/30 border border-red-800/50 text-xs text-red-200 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                <span>{actionError}</span>
+              </div>
+            )}
+
+            {/* Resultado Estruturado da Última Ação */}
+            {actionResult && (
+              <div className="p-3 rounded-lg bg-[#111625] border border-[#24304d] space-y-2 text-[11px] font-mono tabular-nums">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-zinc-200">
+                  <span>
+                    Última ação: <strong>{actionResult.mode}</strong> ·{' '}
+                    {actionResult.dryRun ? 'DRY-RUN (sem escrita)' : 'APLICADA'}
+                  </span>
+                  <span className="text-zinc-400">
+                    Histórico salvo: {actionResult.runRecorded ? 'sim' : 'pendente'}
+                  </span>
+                </div>
+
+                {actionResult.discardResult && (
+                  <div className="text-zinc-300">
+                    Correspondentes (&gt;{actionResult.discardResult.maxAgeHours}h):{' '}
+                    {actionResult.discardResult.matchedCount} · Arquivados:{' '}
+                    {actionResult.discardResult.discardedCount}
+                  </div>
+                )}
+
+                {actionResult.replayResult && (
+                  <div className="text-zinc-300">
+                    Elegíveis p/ replay: {actionResult.replayResult.matchedCount} · Reenfileirados:{' '}
+                    {actionResult.replayResult.requeuedCount}
+                  </div>
+                )}
+
+                {(actionResult.mode === 'preview' || actionResult.mode === 'process') && (
+                  <div className="text-zinc-300 flex flex-wrap gap-x-3 gap-y-1">
+                    <span>Claimed: {actionResult.claimed ?? 0}</span>
+                    <span>Completed: {actionResult.completed ?? 0}</span>
+                    <span>Alertas gerados: {actionResult.notificationsCreated ?? 0}</span>
+                    <span>Dup: {actionResult.duplicatesSkipped ?? 0}</span>
+                    <span>Pref: {actionResult.preferencesSkipped ?? 0}</span>
+                    <span>Bloq. Acesso: {actionResult.accessBlockedSkipped ?? 0}</span>
+                    <span>Anti-Flood: {actionResult.floodCappedSkipped ?? 0}</span>
+                    <span>Obsoletos: {actionResult.discarded ?? 0}</span>
+                    <span>DLQ: {actionResult.deadLettered ?? 0}</span>
+                  </div>
+                )}
+
+                {Array.isArray(actionResult.previewItems) && actionResult.previewItems.length > 0 && (
+                  <div className="pt-2 border-t border-[#1e2842] space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {actionResult.previewItems.map((item) => {
+                      const badge = STATUS_BADGE_MAP[item.predictedOutcome] || STATUS_BADGE_MAP.PENDING;
+                      return (
+                        <div
+                          key={item.id}
+                          className="flex flex-wrap items-center justify-between gap-2 p-2 rounded bg-[#0c111d] border border-[#1a2236] text-[10px]"
+                        >
+                          <div className="text-zinc-200">
+                            <span className="font-bold">{item.eventId}</span>{' '}
+                            <span className="text-zinc-400">({item.ageHours.toFixed(1)}h)</span>
+                            {item.reason && <span className="text-zinc-400"> · {item.reason}</span>}
+                          </div>
+                          <div className="flex items-center gap-2 text-zinc-400">
+                            <span>
+                              Alvo {item.targetedUsers} · Prev. {item.estimatedDeliveries} · Bloq {item.estimatedBlockedByAccess}
+                            </span>
+                            <span className={`px-1.5 py-0.5 rounded border ${badge.cls}`}>
+                              {badge.label}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Execuções Recentes do Outbox Worker & Fila de Atenção */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h5 className="text-xs font-bold text-white">Execuções Recentes do Outbox Worker</h5>
+                  <span className="text-[10px] font-mono text-zinc-500">internal.outbox_job_runs</span>
+                </div>
+
+                {!outboxOps || outboxOps.recentRuns.length === 0 ? (
+                  <p className="text-xs text-zinc-500 py-4 text-center border border-dashed border-[#1a2236] rounded-lg">
+                    Nenhuma execução de outbox registrada ainda.
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                    {outboxOps.recentRuns.map((run) => (
+                      <div
+                        key={run.runId}
+                        className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236] text-[11px] font-mono tabular-nums space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-zinc-200">
+                          <span>
+                            {run.mode} {run.dryRun ? '(dry-run)' : ''} ·{' '}
+                            {new Date(run.startedAt).toLocaleString('pt-BR', {
+                              day: '2-digit',
+                              month: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                          <span className="text-zinc-400">{run.durationMs}ms</span>
+                        </div>
+                        <div className="text-zinc-400 flex flex-wrap gap-x-2.5 gap-y-0.5">
+                          <span>Claim: {run.claimed}</span>
+                          <span>Ok: {run.completed}</span>
+                          <span>Alertas: {run.notificationsCreated}</span>
+                          <span>Dup: {run.duplicatesSkipped ?? 0}</span>
+                          <span>Pref: {run.preferencesSkipped ?? 0}</span>
+                          <span>Acesso: {run.accessBlockedSkipped ?? 0}</span>
+                          <span>Flood: {run.floodCappedSkipped ?? 0}</span>
+                          <span>Retry: {run.retried}</span>
+                          <span>DLQ: {run.deadLettered}</span>
+                          <span>Disc: {run.discarded}</span>
+                          {run.errorsCount > 0 && (
+                            <span className="text-red-300">Erros: {run.errorsCount}</span>
+                          )}
+                        </div>
+                        {run.errorSummary && (
+                          <div className="text-red-300 text-[10px] break-all">{run.errorSummary}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h5 className="text-xs font-bold text-white">Fila de Atenção (Sem PII)</h5>
+                  <span className="text-[10px] font-mono text-zinc-500">
+                    DEAD_LETTER · FAILED · PENDING
+                  </span>
+                </div>
+
+                {!outboxOps || outboxOps.attentionItems.length === 0 ? (
+                  <p className="text-xs text-zinc-500 py-4 text-center border border-dashed border-[#1a2236] rounded-lg">
+                    Nenhum item pendente ou em atenção na fila.
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                    {outboxOps.attentionItems.map((item) => {
+                      const badge = STATUS_BADGE_MAP[item.status] || STATUS_BADGE_MAP.PENDING;
+                      return (
+                        <div
+                          key={item.id}
+                          className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236] text-[11px] font-mono tabular-nums space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-zinc-200 truncate">{item.eventId}</span>
+                            <span className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${badge.cls}`}>
+                              {badge.label}
+                            </span>
+                          </div>
+                          <div className="text-zinc-400 text-[10px] flex flex-wrap gap-x-2.5">
+                            <span>Tentativas: {item.attempts}/{item.maxAttempts}</span>
+                            {item.staleRecoveryCount > 0 && (
+                              <span className="text-amber-300">Stale recov: {item.staleRecoveryCount}</span>
+                            )}
+                            {item.createdAt && (
+                              <span>
+                                Criado: {new Date(item.createdAt).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                              </span>
+                            )}
+                          </div>
+                          {(item.lastError || item.discardReason) && (
+                            <div className="text-red-300 text-[10px] break-all">
+                              {item.lastError || item.discardReason}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
           {/* Histórico de Briefings Persistidos */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div className="p-4 rounded-xl bg-[#0a0e17] border border-[#182136] space-y-3">
@@ -187,7 +742,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                   <Clock className="w-3.5 h-3.5 text-zinc-400" />
                   <span>Últimas Edições Persistidas (DB)</span>
                 </h4>
-                <span className="text-[10px] font-mono text-zinc-500">
+                <span className="text-[10px] font-mono text-zinc-500 tabular-nums">
                   MORNING {snapshot.briefingsSummary.byType.MORNING} · EVENING {snapshot.briefingsSummary.byType.EVENING}
                 </span>
               </div>
@@ -234,7 +789,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
               <div className="flex items-center justify-between">
                 <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
                   <CheckCircle2 className="w-3.5 h-3.5 text-zinc-400" />
-                  <span>Histórico de Execuções do Motor</span>
+                  <span>Histórico de Execuções do Motor (Briefings)</span>
                 </h4>
                 <span className="text-[10px] font-mono text-zinc-500">
                   Cron prod briefing: aguardando validação
@@ -250,7 +805,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                   {snapshot.recentRunLogs.map((log) => (
                     <div
                       key={log.runId}
-                      className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236] text-[11px] font-mono space-y-1"
+                      className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236] text-[11px] font-mono tabular-nums space-y-1"
                     >
                       <div className="flex items-center justify-between gap-2 text-zinc-200">
                         <span>

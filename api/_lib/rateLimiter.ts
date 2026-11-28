@@ -42,6 +42,10 @@ export interface TestRateLimiterStore {
 
 let activeTestStore: TestRateLimiterStore | null = null;
 
+export function hasTestRateLimiterStore(): boolean {
+  return Boolean(activeTestStore);
+}
+
 export function setTestRateLimiterStore(store: TestRateLimiterStore | null): void {
   const isTestEnv = process.env.NODE_ENV === 'test' || process.env.FATOSBR_TEST_MODE === 'true';
   if (!isTestEnv && store !== null) {
@@ -94,17 +98,52 @@ export async function enforceRateLimit(
         };
       }
     } else {
-      // 3. Ausência de conexão PostgreSQL server-side: bloqueio fail-closed para categorias sensíveis
-      if (profile.isHighRisk) {
-        console.error(`[Rate Limit Security] Bloqueio fail-closed ativo para ${key}: Conexão PostgreSQL direta indisponível.`);
-        sendJson(res, 503, {
-          error: 'Serviço temporariamente indisponível. Medida de segurança ativa para operações sensíveis.',
-          code: 'RATE_LIMIT_STORE_UNAVAILABLE'
-        });
-        return false;
+      // 3. Fallback server-side via Supabase service_role RPC quando Postgres direto não estiver configurado
+      let rpcHandled = false;
+      try {
+        const supabase = getServerSupabase() as any;
+        if (supabase && typeof supabase.rpc === 'function') {
+          const rpcRes = await supabase.rpc('check_and_increment_rate_limit', {
+            p_key: key,
+            p_max_requests: profile.maxRequests,
+            p_window_ms: profile.windowMs,
+          });
+          if (rpcRes?.error) {
+            throw rpcRes.error;
+          }
+          if (rpcRes?.data) {
+            const data = rpcRes.data;
+            result = {
+              allowed: Boolean(data.allowed),
+              current: Number(data.current || 1),
+              limit: Number(data.limit || profile.maxRequests),
+              retry_after: Number(data.retry_after || 0),
+              remaining: Number(data.remaining ?? 0),
+            };
+            rpcHandled = true;
+          }
+        }
+      } catch (rpcErr: any) {
+        if (String(rpcErr?.message || '').includes('SUPABASE_UNAVAILABLE')) {
+          // Segue para bloqueio fail-closed abaixo quando nenhum store existir
+        } else {
+          throw rpcErr;
+        }
       }
-      // Rotas de leitura pública geral podem operar em modo tolerante
-      return true;
+
+      // 4. Ausência de conexão PostgreSQL e Supabase RPC: bloqueio fail-closed para categorias sensíveis
+      if (!rpcHandled) {
+        if (profile.isHighRisk) {
+          console.error(`[Rate Limit Security] Bloqueio fail-closed ativo para ${key}: Conexão PostgreSQL direta indisponível.`);
+          sendJson(res, 503, {
+            error: 'Serviço temporariamente indisponível. Medida de segurança ativa para operações sensíveis.',
+            code: 'RATE_LIMIT_STORE_UNAVAILABLE'
+          });
+          return false;
+        }
+        // Rotas de leitura pública geral podem operar em modo tolerante
+        return true;
+      }
     }
   } catch (err: any) {
     const isMissingFunction = err?.message?.includes('42883') || err?.message?.includes('does not exist');

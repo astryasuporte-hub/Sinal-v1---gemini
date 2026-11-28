@@ -14,13 +14,16 @@
  */
 
 import { sendJson, setCorsHeaders, readJsonBody } from '../../common.js';
-import { verifyAdminRequest } from '../../adminAuth.js';
+import { verifyAdminRequest, verifySupabaseAdminSession } from '../../adminAuth.js';
 import { safeCompare } from '../../crypto.js';
 import { acquireDistributedLeaseLock } from '../../distributedLock.js';
+import { isPostgresConfigured } from '../../postgres.js';
+import { enforceRateLimit, hasTestRateLimiterStore } from '../../rateLimiter.js';
 import {
   discardObsoleteOutboxItems,
   getNotificationOutboxStats,
   getOutboxOpsSnapshot,
+  isOutboxTestDepsActive,
   previewNotificationOutboxBatch,
   processNotificationOutboxBatch,
   recordOutboxJobRun,
@@ -33,13 +36,17 @@ type OutboxWorkerMode = 'process' | 'preview' | 'ops' | 'discard_obsolete' | 're
 
 interface TriggerAuthResult {
   authorized: boolean;
+  statusCode: 200 | 401 | 403;
+  reason?: 'NO_SESSION' | 'INVALID_SESSION' | 'NOT_ADMIN';
   isCron: boolean;
   isAdmin: boolean;
 }
 
 interface OutboxHandlerDeps {
   verifyAdminRequest: typeof verifyAdminRequest;
+  verifySupabaseAdminSession: typeof verifySupabaseAdminSession;
   acquireDistributedLeaseLock: typeof acquireDistributedLeaseLock;
+  enforceRateLimit: typeof enforceRateLimit;
 }
 
 let testHandlerDeps: Partial<OutboxHandlerDeps> | null = null;
@@ -79,21 +86,53 @@ function resolveMode(rawMode: unknown, dryRun: boolean): OutboxWorkerMode {
 async function authorizeTrigger(req: any): Promise<TriggerAuthResult> {
   const authHeader = String(req?.headers?.authorization || '');
   if (!authHeader.startsWith('Bearer ')) {
-    return { authorized: false, isCron: false, isAdmin: false };
+    return { authorized: false, statusCode: 401, reason: 'NO_SESSION', isCron: false, isAdmin: false };
   }
   const token = authHeader.slice(7).trim();
-  if (!token) return { authorized: false, isCron: false, isAdmin: false };
+  if (!token) {
+    return { authorized: false, statusCode: 401, reason: 'NO_SESSION', isCron: false, isAdmin: false };
+  }
 
   const cronSecret = (process.env.CRON_SECRET || '').trim();
   const isCron = Boolean(cronSecret && safeCompare(token, cronSecret));
 
-  const verifyFn = testHandlerDeps?.verifyAdminRequest || verifyAdminRequest;
-  const isAdmin = await verifyFn(req);
+  const adminSecret = (process.env.ADMIN_SECRET || '').trim();
+  if (adminSecret && safeCompare(token, adminSecret)) {
+    return {
+      authorized: true,
+      statusCode: 200,
+      isCron,
+      isAdmin: true,
+    };
+  }
+
+  if (testHandlerDeps?.verifyAdminRequest) {
+    const mockAdmin = await testHandlerDeps.verifyAdminRequest(req);
+    if (mockAdmin) {
+      return { authorized: true, statusCode: 200, isCron, isAdmin: true };
+    }
+    if (isCron) {
+      return { authorized: true, statusCode: 200, isCron: true, isAdmin: false };
+    }
+    return { authorized: false, statusCode: 401, reason: 'INVALID_SESSION', isCron: false, isAdmin: false };
+  }
+
+  const verifySessionFn = testHandlerDeps?.verifySupabaseAdminSession || verifySupabaseAdminSession;
+  const sessionRes = await verifySessionFn(req);
+  if (sessionRes.authorized) {
+    return { authorized: true, statusCode: 200, isCron, isAdmin: true };
+  }
+
+  if (isCron) {
+    return { authorized: true, statusCode: 200, isCron: true, isAdmin: false };
+  }
 
   return {
-    authorized: isCron || isAdmin,
-    isCron,
-    isAdmin,
+    authorized: false,
+    statusCode: sessionRes.statusCode,
+    reason: sessionRes.reason,
+    isCron: false,
+    isAdmin: false,
   };
 }
 
@@ -114,8 +153,28 @@ export default async function handler(req: any, res: any) {
     });
   }
 
+  const shouldEnforceRateLimit =
+    Boolean(testHandlerDeps?.enforceRateLimit) ||
+    hasTestRateLimiterStore() ||
+    isPostgresConfigured() ||
+    Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) ||
+    (!isOutboxTestDepsActive() && !testHandlerDeps);
+
+  if (shouldEnforceRateLimit) {
+    const rateLimitFn = testHandlerDeps?.enforceRateLimit || enforceRateLimit;
+    const allowed = await rateLimitFn(req, res, 'admin', 'outbox');
+    if (!allowed) return;
+  }
+
   const auth = await authorizeTrigger(req);
   if (!auth.authorized) {
+    if (auth.statusCode === 403 || auth.reason === 'NOT_ADMIN') {
+      return sendJson(res, 403, {
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'Permissão administrativa necessária para operar a outbox.',
+      });
+    }
     return sendJson(res, 401, {
       success: false,
       error: 'UNAUTHORIZED',
@@ -136,10 +195,20 @@ export default async function handler(req: any, res: any) {
     const rawMode = body?.mode ?? urlObj.searchParams.get('mode');
     const mode = resolveMode(rawMode, requestedDryRun);
 
-    // Operações administrativas explícitas de replay ou descarte mutante exigem privilégio admin real
-    const requiresAdmin =
+    const isMutatingAdminMode =
       mode === 'replay' || (mode === 'discard_obsolete' && !parseBoolFlag(rawDryRun, true));
-    if (requiresAdmin && !auth.isAdmin) {
+
+    if (isMutatingAdminMode && req.method !== 'POST') {
+      return sendJson(res, 405, {
+        success: false,
+        error: 'METHOD_NOT_ALLOWED',
+        mode,
+        message: 'Operações de replay ou descarte mutante exigem método POST.',
+      });
+    }
+
+    // Operações administrativas explícitas de replay ou descarte mutante exigem privilégio admin real
+    if (isMutatingAdminMode && !auth.isAdmin) {
       return sendJson(res, 403, {
         success: false,
         error: 'ADMIN_REQUIRED_FOR_MODE',
@@ -233,13 +302,13 @@ export default async function handler(req: any, res: any) {
         queueStatsAfter: statsAfter,
       };
 
-      await recordOutboxJobRun({
+      const runRecorded = await recordOutboxJobRun({
         ...runLog,
         errorsCount: preview.errors.length,
         errorSummary: preview.errors.length > 0 ? preview.errors.slice(0, 5).join(' | ') : null,
       });
 
-      console.info('[NotificationOutboxWorker]', JSON.stringify(runLog));
+      console.info('[NotificationOutboxWorker]', JSON.stringify({ ...runLog, runRecorded }));
 
       return sendJson(res, 200, {
         ...preview,
@@ -247,7 +316,8 @@ export default async function handler(req: any, res: any) {
         mode: 'preview',
         batchesExecuted: 1,
         statsAfter,
-        runLog,
+        runRecorded,
+        runLog: { ...runLog, runRecorded },
       });
     }
 
@@ -313,11 +383,11 @@ export default async function handler(req: any, res: any) {
           queueStatsAfter: statsAfter,
         };
 
-        await recordOutboxJobRun({
+        const runRecorded = await recordOutboxJobRun({
           ...runLog,
           meta: { maxAgeHours: discardResult.maxAgeHours, reason },
         });
-        console.info('[NotificationOutboxWorker]', JSON.stringify(runLog));
+        console.info('[NotificationOutboxWorker]', JSON.stringify({ ...runLog, runRecorded }));
 
         return sendJson(res, 200, {
           success: true,
@@ -325,7 +395,8 @@ export default async function handler(req: any, res: any) {
           dryRun: discardResult.dryRun,
           discardResult,
           statsAfter,
-          runLog,
+          runRecorded,
+          runLog: { ...runLog, runRecorded },
         });
       }
 
@@ -384,11 +455,11 @@ export default async function handler(req: any, res: any) {
           queueStatsAfter: statsAfter,
         };
 
-        await recordOutboxJobRun({
+        const runRecorded = await recordOutboxJobRun({
           ...runLog,
           meta: { includeDeadLetter, includeFailed, resetAttempts },
         });
-        console.info('[NotificationOutboxWorker]', JSON.stringify(runLog));
+        console.info('[NotificationOutboxWorker]', JSON.stringify({ ...runLog, runRecorded }));
 
         return sendJson(res, 200, {
           success: true,
@@ -396,7 +467,8 @@ export default async function handler(req: any, res: any) {
           dryRun: replayResult.dryRun,
           replayResult,
           statsAfter,
-          runLog,
+          runRecorded,
+          runLog: { ...runLog, runRecorded },
         });
       }
 
@@ -484,7 +556,7 @@ export default async function handler(req: any, res: any) {
         queueStatsAfter: statsAfter,
       };
 
-      await recordOutboxJobRun({
+      const runRecorded = await recordOutboxJobRun({
         ...runLog,
         errorSummary: errors.length > 0 ? errors.slice(0, 5).join(' | ') : null,
         meta: {
@@ -495,7 +567,7 @@ export default async function handler(req: any, res: any) {
         },
       });
 
-      console.info('[NotificationOutboxWorker]', JSON.stringify(runLog));
+      console.info('[NotificationOutboxWorker]', JSON.stringify({ ...runLog, runRecorded }));
 
       return sendJson(res, 200, {
         success: true,
@@ -516,7 +588,8 @@ export default async function handler(req: any, res: any) {
         batchesExecuted,
         stoppedByTimeBudget,
         statsAfter,
-        runLog,
+        runRecorded,
+        runLog: { ...runLog, runRecorded },
       });
     } finally {
       await lock.release();

@@ -98,7 +98,7 @@ export interface OutboxPreviewItem {
   attempts: number;
   maxAttempts: number;
   ageHours: number;
-  predictedOutcome: 'PROCESS' | 'DISCARD_OBSOLETE' | 'DEAD_LETTER_INVALID';
+  predictedOutcome: 'PROCESS' | 'DISCARD_OBSOLETE' | 'DEAD_LETTER_INVALID' | 'ERROR';
   reason?: string;
   targetedUsers: number;
   estimatedDeliveries: number;
@@ -143,12 +143,20 @@ export interface OutboxOpsSnapshot {
     startedAt: string;
     finishedAt: string;
     durationMs: number;
+    limit?: number;
+    maxBatches?: number;
+    batchesExecuted?: number;
     claimed: number;
     completed: number;
     retried: number;
     deadLettered: number;
     discarded: number;
     notificationsCreated: number;
+    duplicatesSkipped?: number;
+    preferencesSkipped?: number;
+    accessBlockedSkipped?: number;
+    floodCappedSkipped?: number;
+    partialFailuresCount?: number;
     errorsCount: number;
     errorSummary?: string | null;
   }>;
@@ -179,6 +187,10 @@ interface OutboxDeps {
 }
 
 let testOutboxDeps: OutboxDeps | null = null;
+
+export function isOutboxTestDepsActive(): boolean {
+  return Boolean(testOutboxDeps);
+}
 
 export function setNotificationOutboxTestDeps(deps: Partial<OutboxDeps> | null): void {
   if (!deps) {
@@ -551,11 +563,18 @@ async function completeOutboxItemCompat(
     p_execution_meta: executionMeta,
     p_run_id: runId || null,
   });
-  if (res?.error && isMissingFunctionOrColumnError(res.error)) {
-    await supabase.rpc('complete_notification_outbox_item', {
-      p_id: itemId,
-      p_dispatched_count: dispatchedCount,
-    });
+  if (res?.error) {
+    if (isMissingFunctionOrColumnError(res.error)) {
+      const legacyRes = await supabase.rpc('complete_notification_outbox_item', {
+        p_id: itemId,
+        p_dispatched_count: dispatchedCount,
+      });
+      if (legacyRes?.error) {
+        throw new Error(legacyRes.error.message || 'Falha ao concluir item da outbox (RPC legado)');
+      }
+      return;
+    }
+    throw new Error(res.error.message || 'Falha ao concluir item da outbox');
   }
 }
 
@@ -596,12 +615,19 @@ async function failOutboxItemCompat(
     p_force_dead_letter: forceDeadLetter,
     p_run_id: runId || null,
   });
-  if (failRes?.error && isMissingFunctionOrColumnError(failRes.error)) {
-    failRes = await supabase.rpc('fail_notification_outbox_item', {
-      p_id: itemId,
-      p_error: errorMsg,
-      p_retry_delay_seconds: retryDelaySec,
-    });
+  if (failRes?.error) {
+    if (isMissingFunctionOrColumnError(failRes.error)) {
+      failRes = await supabase.rpc('fail_notification_outbox_item', {
+        p_id: itemId,
+        p_error: errorMsg,
+        p_retry_delay_seconds: retryDelaySec,
+      });
+      if (failRes?.error) {
+        throw new Error(failRes.error.message || 'Falha ao registrar erro na outbox (RPC legado)');
+      }
+    } else {
+      throw new Error(failRes.error.message || 'Falha ao registrar erro na outbox');
+    }
   }
   const st = String(failRes?.data?.status || 'FAILED').toUpperCase();
   return st === 'DEAD_LETTER' ? 'DEAD_LETTER' : 'FAILED';
@@ -636,9 +662,12 @@ async function discardOutboxItemCompat(
     p_execution_meta: executionMeta,
     p_run_id: runId || null,
   });
-  if (res?.error && isMissingFunctionOrColumnError(res.error)) {
-    await completeOutboxItemCompat(itemId, 0, { ...executionMeta, legacyDiscardedReason: reason }, runId);
-    return true;
+  if (res?.error) {
+    if (isMissingFunctionOrColumnError(res.error)) {
+      await completeOutboxItemCompat(itemId, 0, { ...executionMeta, legacyDiscardedReason: reason }, runId);
+      return true;
+    }
+    throw new Error(res.error.message || 'Falha ao descartar item obsoleto da outbox');
   }
   return Boolean(res?.data?.discarded);
 }
@@ -674,16 +703,184 @@ export async function previewNotificationOutboxBatch(
     items = (dueRes.rows || []) as NotificationOutboxItem[];
   } else {
     const supabase = deps.getServerSupabase() as any;
-    if (supabase && typeof supabase.rpc === 'function') {
+    if (!supabase) {
+      throw new Error('OUTBOX_STORE_UNAVAILABLE');
+    }
+
+    let loadedViaSchema = false;
+    if (typeof supabase.schema === 'function') {
+      try {
+        const schemaRes = await supabase
+          .schema('internal')
+          .from('notification_outbox')
+          .select('*')
+          .in('status', ['PENDING', 'FAILED'])
+          .order('next_retry_at', { ascending: true })
+          .limit(limit);
+        if (!schemaRes?.error && Array.isArray(schemaRes?.data)) {
+          items = schemaRes.data.filter((it: any) => {
+            const attempts = Number(it.attempts ?? 0);
+            const maxAttempts = Number(it.max_attempts ?? 5);
+            const retryMs = it.next_retry_at ? Date.parse(String(it.next_retry_at)) : 0;
+            return attempts < maxAttempts && (!Number.isFinite(retryMs) || retryMs <= nowMs);
+          });
+          loadedViaSchema = true;
+        }
+      } catch {}
+    }
+
+    if (!loadedViaSchema && typeof supabase.rpc === 'function') {
       const opsRes = await supabase.rpc('get_outbox_ops_metrics', {
         p_recent_runs_limit: 5,
-        p_sample_limit: limit,
+        p_sample_limit: Math.max(limit, 50),
       });
-      if (!opsRes?.error && Array.isArray(opsRes?.data?.attentionItems)) {
-        items = (opsRes.data.attentionItems as any[]).filter(
-          (it) => it.status === 'PENDING' || it.status === 'FAILED'
-        );
+      if (opsRes?.error) {
+        throw new Error(opsRes.error.message || 'Falha ao consultar prévia da outbox');
       }
+      const attentionRaw = Array.isArray(opsRes?.data?.attentionItems)
+        ? (opsRes.data.attentionItems as any[])
+        : [];
+
+      const candidates = attentionRaw
+        .map((it): NotificationOutboxItem => {
+          const eventId = String(it.event_id ?? it.eventId ?? '');
+          const eventType = String(it.event_type ?? it.eventType ?? 'NEWS_HIGH_RELEVANCE');
+          const attempts = Number(it.attempts ?? 0);
+          const maxAttempts = Number(it.max_attempts ?? it.maxAttempts ?? 5);
+          const nextRetryAt = it.next_retry_at ?? it.nextRetryAt ?? new Date(0).toISOString();
+          const createdAt = it.created_at ?? it.createdAt ?? undefined;
+          return {
+            id: String(it.id),
+            dedup_key: String(it.dedup_key || `event:${eventId}`),
+            event_id: eventId,
+            event_type: eventType,
+            payload: it.payload,
+            status: String(it.status || 'PENDING').toUpperCase() as OutboxStatus,
+            attempts,
+            max_attempts: maxAttempts,
+            next_retry_at: String(nextRetryAt),
+            locked_until: it.locked_until ?? null,
+            last_error: it.last_error ?? it.lastError ?? null,
+            stale_recovery_count: Number(it.stale_recovery_count ?? it.staleRecoveryCount ?? 0),
+            created_at: createdAt ? String(createdAt) : undefined,
+            updated_at: (it.updated_at ?? it.updatedAt) ? String(it.updated_at ?? it.updatedAt) : undefined,
+          };
+        })
+        .filter((it) => {
+          if (it.status !== 'PENDING' && it.status !== 'FAILED') return false;
+          if (it.attempts >= it.max_attempts) return false;
+          const retryMs = Date.parse(it.next_retry_at);
+          return !Number.isFinite(retryMs) || retryMs <= nowMs;
+        })
+        .sort((a, b) => {
+          const aRetry = Date.parse(a.next_retry_at || '') || 0;
+          const bRetry = Date.parse(b.next_retry_at || '') || 0;
+          if (aRetry !== bRetry) return aRetry - bRetry;
+          return (Date.parse(a.created_at || '') || 0) - (Date.parse(b.created_at || '') || 0);
+        })
+        .slice(0, limit);
+
+      // get_outbox_ops_metrics omite payload por leveza; hidratar a partir de public.events para simular audiência real
+      const missingPayloadEventIds = Array.from(
+        new Set(candidates.filter((c) => !c.payload && c.event_id).map((c) => c.event_id))
+      );
+
+      if (missingPayloadEventIds.length > 0 && typeof supabase.from === 'function') {
+        const eventsById = new Map<string, any>();
+        const entitiesByEvent = new Map<string, string[]>();
+        const topicsByEvent = new Map<string, string[]>();
+        const sourcesByEvent = new Map<string, string[]>();
+
+        try {
+          const { data: evRows } = await supabase
+            .from('events')
+            .select('id, title, summary, relevance_score, status, revision, published_at, created_at')
+            .in('id', missingPayloadEventIds);
+          for (const ev of evRows || []) {
+            if (ev?.id) eventsById.set(String(ev.id), ev);
+          }
+        } catch {}
+
+        try {
+          const { data: entRows } = await supabase
+            .from('event_entities')
+            .select('event_id, entity_id')
+            .in('event_id', missingPayloadEventIds);
+          for (const r of entRows || []) {
+            if (r?.event_id && r?.entity_id) {
+              const list = entitiesByEvent.get(String(r.event_id)) || [];
+              list.push(String(r.entity_id));
+              entitiesByEvent.set(String(r.event_id), list);
+            }
+          }
+        } catch {}
+
+        try {
+          const { data: topRows } = await supabase
+            .from('event_topics')
+            .select('event_id, topic_id')
+            .in('event_id', missingPayloadEventIds);
+          for (const r of topRows || []) {
+            if (r?.event_id && r?.topic_id) {
+              const list = topicsByEvent.get(String(r.event_id)) || [];
+              list.push(String(r.topic_id));
+              topicsByEvent.set(String(r.event_id), list);
+            }
+          }
+        } catch {}
+
+        try {
+          const { data: eaRows } = await supabase
+            .from('event_articles')
+            .select('event_id, article_id')
+            .in('event_id', missingPayloadEventIds);
+          const articleIds = Array.from(
+            new Set((eaRows || []).map((r: any) => r?.article_id).filter(Boolean).map(String))
+          );
+          if (articleIds.length > 0) {
+            const { data: artRows } = await supabase
+              .from('articles')
+              .select('id, source_id')
+              .in('id', articleIds);
+            const sourceByArticle = new Map<string, string>();
+            for (const a of artRows || []) {
+              if (a?.id && a?.source_id) sourceByArticle.set(String(a.id), String(a.source_id));
+            }
+            for (const r of eaRows || []) {
+              const srcId = sourceByArticle.get(String(r?.article_id));
+              if (r?.event_id && srcId) {
+                const list = sourcesByEvent.get(String(r.event_id)) || [];
+                if (!list.includes(srcId)) list.push(srcId);
+                sourcesByEvent.set(String(r.event_id), list);
+              }
+            }
+          }
+        } catch {}
+
+        for (const c of candidates) {
+          if (c.payload) continue;
+          const ev = eventsById.get(c.event_id);
+          if (ev) {
+            c.payload = {
+              eventId: String(ev.id),
+              title: String(ev.title || ''),
+              summary: ev.summary ? String(ev.summary) : undefined,
+              relevanceScore:
+                ev.relevance_score !== undefined && ev.relevance_score !== null
+                  ? Number(ev.relevance_score)
+                  : undefined,
+              entityIds: entitiesByEvent.get(c.event_id) || [],
+              topicIds: topicsByEvent.get(c.event_id) || [],
+              sourceIds: sourcesByEvent.get(c.event_id) || [],
+              type: c.event_type === 'EVENT_UPDATED' ? 'EVENT_UPDATED' : 'NEWS_HIGH_RELEVANCE',
+              eventRevision: Math.max(1, Number(ev.revision || 1)),
+              publishedAt: ev.published_at || ev.created_at || c.created_at,
+            };
+          }
+        }
+      }
+
+      items = candidates;
     }
   }
 
@@ -784,7 +981,8 @@ export async function previewNotificationOutboxBatch(
         attempts: item.attempts,
         maxAttempts: item.max_attempts,
         ageHours: validation.ageHours,
-        predictedOutcome: 'PROCESS',
+        predictedOutcome: simRes.errors > 0 && created === 0 && duplicates === 0 ? 'ERROR' : 'PROCESS',
+        ...(simRes.errors > 0 ? { reason: (simRes.errorDetails || []).slice(0, 2).join('; ') } : {}),
         targetedUsers: Number(simRes.targetedUsers || 0),
         estimatedDeliveries: created,
         estimatedDuplicates: duplicates,
@@ -793,7 +991,25 @@ export async function previewNotificationOutboxBatch(
         estimatedFloodCapped: floodCapped,
       });
     } catch (err: any) {
-      errors.push(`${item.event_id}: ${err?.message || 'Erro na simulação dry-run'}`);
+      const errMsg = err?.message || 'Erro na simulação dry-run';
+      errors.push(`${item.event_id}: ${errMsg}`);
+      previewItems.push({
+        id: item.id,
+        eventId: item.event_id,
+        eventType: item.event_type,
+        status: item.status,
+        attempts: item.attempts,
+        maxAttempts: item.max_attempts,
+        ageHours: validation.ageHours,
+        predictedOutcome: 'ERROR',
+        reason: errMsg,
+        targetedUsers: 0,
+        estimatedDeliveries: 0,
+        estimatedDuplicates: 0,
+        estimatedSkippedByPreferences: 0,
+        estimatedBlockedByAccess: 0,
+        estimatedFloodCapped: 0,
+      });
     }
   }
 
@@ -947,13 +1163,33 @@ export async function processNotificationOutboxBatch(
       : { dispatchException: true };
 
     if (!dispatchError) {
-      completed++;
-      await completeOutboxItemCompat(
-        item.id,
-        Number(dispatchRes?.created || 0),
-        execMeta,
-        options?.runId
-      );
+      try {
+        await completeOutboxItemCompat(
+          item.id,
+          Number(dispatchRes?.created || 0),
+          execMeta,
+          options?.runId
+        );
+        completed++;
+      } catch (completeErr: any) {
+        const msg = completeErr?.message || 'Falha ao persistir COMPLETED na outbox';
+        errors.push(`${item.event_id}: ${msg}`);
+        const retryDelaySec = Math.min(3600, 30 * Math.pow(2, Number(item.attempts || 0)));
+        try {
+          const failStatus = await failOutboxItemCompat(
+            item.id,
+            msg,
+            retryDelaySec,
+            { ...execMeta, completionPersistFailed: true },
+            false,
+            options?.runId
+          );
+          if (failStatus === 'DEAD_LETTER') deadLettered++;
+          else retried++;
+        } catch (failErr: any) {
+          errors.push(`${item.event_id}: ${failErr?.message || 'Falha ao reverter item para FAILED'}`);
+        }
+      }
     } else {
       errors.push(`${item.event_id}: ${dispatchError}`);
       const retryDelaySec = Math.min(3600, 30 * Math.pow(2, Number(item.attempts || 0)));
@@ -1178,7 +1414,13 @@ export async function recordOutboxJobRun(record: OutboxJobRunRecord): Promise<bo
         p_error_summary: record.errorSummary || null,
         p_meta: record.meta || {},
       });
-      return !rpcRes?.error;
+      if (rpcRes?.error) {
+        if (!isMissingFunctionOrColumnError(rpcRes.error)) {
+          console.warn('[NotificationOutbox] Aviso RPC ao persistir outbox_job_runs:', rpcRes.error.message);
+        }
+        return false;
+      }
+      return true;
     }
   } catch (err: any) {
     if (!isMissingFunctionOrColumnError(err)) {

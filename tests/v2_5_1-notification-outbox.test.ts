@@ -28,7 +28,9 @@ import {
   enqueueNotificationOutbox,
   getNotificationOutboxStats,
   getOutboxOpsSnapshot,
+  previewNotificationOutboxBatch,
   processNotificationOutboxBatch,
+  recordOutboxJobRun,
   setNotificationOutboxTestDeps,
 } from '../api/_lib/notificationOutbox.js';
 import processOutboxHandler, {
@@ -39,6 +41,7 @@ import {
   acquireDistributedLeaseLock,
   setDistributedLockTestDeps,
 } from '../api/_lib/distributedLock.js';
+import { setTestRateLimiterStore } from '../api/_lib/rateLimiter.js';
 
 let passed = 0;
 let failed = 0;
@@ -386,8 +389,10 @@ async function main() {
 
   const savedCron = process.env.CRON_SECRET;
   const savedAdmin = process.env.ADMIN_SECRET;
+  const savedTestMode = process.env.FATOSBR_TEST_MODE;
   process.env.CRON_SECRET = 'cron_v251_test_secret';
   process.env.ADMIN_SECRET = 'admin_v251_test_secret';
+  process.env.FATOSBR_TEST_MODE = 'true';
 
   const db = await setupIsolatedDatabase();
   const sbAdapter = createPgSupabaseAdapter(db);
@@ -939,7 +944,426 @@ async function main() {
       'Rollback V2.5.1 reverte objetos aditivos preservando 100% dos 102 registros e restaurando RPCs V2.4.1',
       JSON.stringify({ rows: rowsAfterRollback.rows[0].cnt, jobRunsExists: jobRunsTableExists.rows[0].exists_flag })
     );
+
+    // -------------------------------------------------------------------------
+    // 11. Modo Supabase REST-Only (!DATABASE_URL): Hidratação de Payload & Trial Expirado sem Row
+    // -------------------------------------------------------------------------
+    console.log('\n📋 11. Modo Supabase REST-Only (!isPostgresConfigured): Hidratação & Bloqueio de Trial Sem Linha');
+
+    const USER_REST_PRO = 'aaaa1111-1111-4111-8111-111111111111';
+    const USER_REST_TRIAL_NO_SUB = 'bbbb2222-2222-4222-8222-222222222222';
+    const recentIso = new Date(Date.now() - 2 * 3600_000).toISOString();
+    const expiredCreatedAt = new Date(Date.now() - 15 * 24 * 3600_000).toISOString();
+
+    const restTables: Record<string, any[]> = {
+      events: [
+        {
+          id: 'evt-rest-hydrated',
+          title: 'Hidratação Supabase REST Validada',
+          summary: 'Resumo simulado para fallback REST.',
+          relevance_score: 91,
+          status: 'ACTIVE',
+          revision: 1,
+          published_at: recentIso,
+          created_at: recentIso,
+        },
+      ],
+      event_entities: [{ event_id: 'evt-rest-hydrated', entity_id: 'ent-vale' }],
+      event_topics: [],
+      event_articles: [{ event_id: 'evt-rest-hydrated', article_id: 'art-1' }],
+      articles: [{ id: 'art-1', source_id: 'src-valor' }],
+      user_entity_follows: [
+        { user_id: USER_REST_PRO, entity_id: 'ent-vale' },
+        { user_id: USER_REST_TRIAL_NO_SUB, entity_id: 'ent-vale' },
+      ],
+      user_topic_follows: [],
+      user_source_follows: [],
+      user_preferences: [
+        { id: USER_REST_PRO, email_breaking_alerts: true },
+        { id: USER_REST_TRIAL_NO_SUB, email_breaking_alerts: true },
+      ],
+      user_settings: [
+        { user_id: USER_REST_PRO, is_suspended: false, account_controls: {}, notification_settings: { urgentEvents: true, entityUpdates: true } },
+        { user_id: USER_REST_TRIAL_NO_SUB, is_suspended: false, account_controls: {}, notification_settings: { urgentEvents: true, entityUpdates: true } },
+      ],
+      profiles: [
+        { id: USER_REST_PRO, user_id: USER_REST_PRO, status: 'ACTIVE', is_active: true, created_at: expiredCreatedAt },
+        { id: USER_REST_TRIAL_NO_SUB, user_id: USER_REST_TRIAL_NO_SUB, status: 'ACTIVE', is_active: true, created_at: expiredCreatedAt },
+      ],
+      subscriptions: [
+        // Apenas USER_REST_PRO tem linha; USER_REST_TRIAL_NO_SUB tem 0 linhas e created_at > 7 dias (deve ser bloqueado!)
+        { user_id: USER_REST_PRO, plan: 'PRO', status: 'ACTIVE', current_period_end: futureIso },
+      ],
+      notifications: [],
+    };
+
+    const restMockSupabase: any = {
+      schema: () => ({
+        from: () => ({
+          select: () => ({
+            in: () => ({
+              order: () => ({
+                limit: async () => ({ data: null, error: { code: 'PGRST106', message: 'Invalid schema: internal' } }),
+              }),
+            }),
+          }),
+        }),
+      }),
+      from(table: string) {
+        const rows = restTables[table] || [];
+        const filters: Array<(r: any) => boolean> = [];
+        let limitVal: number | undefined;
+        let singleMode: 'single' | 'maybeSingle' | undefined;
+        const exec = async () => {
+          let filtered = rows.filter((r) => filters.every((f) => f(r)));
+          if (typeof limitVal === 'number') filtered = filtered.slice(0, limitVal);
+          if (singleMode === 'maybeSingle') return { data: filtered[0] ?? null, error: null };
+          if (singleMode === 'single') return { data: filtered[0] ?? null, error: filtered.length === 1 ? null : { message: 'not single' } };
+          return { data: filtered, error: null };
+        };
+        const q: any = {
+          select() { return q; },
+          eq(c: string, v: any) { filters.push((r) => String(r?.[c]) === String(v)); return q; },
+          gte(c: string, v: any) { filters.push((r) => String(r?.[c] || '') >= String(v)); return q; },
+          in(c: string, vals: any[]) {
+            const set = new Set((vals || []).map(String));
+            filters.push((r) => set.has(String(r?.[c])));
+            return q;
+          },
+          contains() { return q; },
+          order() { return q; },
+          limit(n: number) { limitVal = n; return q; },
+          single() { singleMode = 'single'; return exec(); },
+          maybeSingle() { singleMode = 'maybeSingle'; return exec(); },
+          then(resFn: any, rejFn: any) { return exec().then(resFn, rejFn); },
+        };
+        return q;
+      },
+      async rpc(fnName: string, args: any = {}) {
+        if (fnName === 'get_outbox_ops_metrics') {
+          return {
+            data: {
+              summary: { pending: 1, processing: 0, failed: 0, deadLetter: 0, completed: 0, discarded: 0 },
+              recentRuns: [],
+              attentionItems: [
+                {
+                  id: 'outbox-rest-1',
+                  eventId: 'evt-rest-hydrated',
+                  eventType: 'NEWS_HIGH_RELEVANCE',
+                  status: 'PENDING',
+                  attempts: 0,
+                  maxAttempts: 5,
+                  nextRetryAt: new Date(Date.now() - 1000).toISOString(),
+                  createdAt: recentIso,
+                },
+              ],
+            },
+            error: null,
+          };
+        }
+        if (fnName === 'check_and_increment_rate_limit') {
+          return {
+            data: { allowed: true, current: 1, limit: args?.p_max_requests || 20, retry_after: 0, remaining: 19 },
+            error: null,
+          };
+        }
+        return { data: null, error: { code: '42883', message: 'function does not exist' } };
+      },
+    };
+
+    setNotificationEngineTestDeps({
+      isPostgresConfigured: () => false,
+      getServerSupabase: () => restMockSupabase,
+    });
+    setNotificationOutboxTestDeps({
+      isPostgresConfigured: () => false,
+      getServerSupabase: () => restMockSupabase,
+      dispatchFn: notificationEngine.dispatchSegmentedNotificationsForEvent.bind(notificationEngine),
+    });
+
+    const restPreview = await previewNotificationOutboxBatch({ limit: 5, maxAgeHours: 72 });
+    const restItem = restPreview.previewItems?.[0];
+
+    assert(
+      restPreview.claimed === 1 &&
+        restPreview.deadLettered === 0 &&
+        restItem?.predictedOutcome === 'PROCESS' &&
+        restItem?.targetedUsers === 2 &&
+        restItem?.estimatedDeliveries === 1 &&
+        restItem?.estimatedBlockedByAccess === 1,
+      'Modo REST (!DATABASE_URL) hidrata payload via public.events e bloqueia usuário trial expirado sem linha em subscriptions',
+      JSON.stringify({ restPreview })
+    );
+
+    // -------------------------------------------------------------------------
+    // 12. Rate Limiting (429 / 503 / RPC), Auth (401 vs 403) & Method Guard (405)
+    // -------------------------------------------------------------------------
+    console.log('\n📋 12. Rate Limiter, Separação 403/401, Method Guard 405 & Fallback RPC');
+
+    let rlCalls = 0;
+    setTestRateLimiterStore({
+      async checkAndIncrement() {
+        rlCalls++;
+        if (rlCalls > 1) {
+          return { allowed: false, current: 21, limit: 20, retry_after: 45, remaining: 0 };
+        }
+        return { allowed: true, current: 1, limit: 20, retry_after: 0, remaining: 19 };
+      },
+    });
+    setProcessOutboxTestDeps({
+      verifySupabaseAdminSession: async (req: any) => {
+        const auth = String(req?.headers?.authorization || '');
+        if (auth === 'Bearer non_admin_jwt') {
+          return { authorized: false, statusCode: 403, reason: 'NOT_ADMIN', userId: 'usr-regular' };
+        }
+        return { authorized: false, statusCode: 401, reason: 'INVALID_SESSION' };
+      },
+    });
+
+    const nonAdmin403Res = createMockRes();
+    await processOutboxHandler(
+      { method: 'GET', url: '/api/notifications/process-outbox?mode=ops', headers: { authorization: 'Bearer non_admin_jwt' } },
+      nonAdmin403Res
+    );
+
+    const rateLimited429Res = createMockRes();
+    await processOutboxHandler(
+      { method: 'GET', url: '/api/notifications/process-outbox?mode=ops', headers: { authorization: 'Bearer non_admin_jwt' } },
+      rateLimited429Res
+    );
+    setTestRateLimiterStore(null);
+
+    const getReplay405Res = createMockRes();
+    await processOutboxHandler(
+      { method: 'GET', url: '/api/notifications/process-outbox?mode=replay&dryRun=false', headers: { authorization: 'Bearer admin_v251_test_secret' } },
+      getReplay405Res
+    );
+
+    const getDiscardMutate405Res = createMockRes();
+    await processOutboxHandler(
+      { method: 'GET', url: '/api/notifications/process-outbox?mode=discard_obsolete&dryRun=false', headers: { authorization: 'Bearer admin_v251_test_secret' } },
+      getDiscardMutate405Res
+    );
+
+    setProcessOutboxTestDeps({
+      enforceRateLimit: async (_req: any, res: any) => {
+        res.statusCode = 503;
+        res.end(JSON.stringify({ code: 'RATE_LIMIT_STORE_UNAVAILABLE' }));
+        return false;
+      },
+    });
+    const rateStore503Res = createMockRes();
+    await processOutboxHandler(
+      { method: 'GET', url: '/api/notifications/process-outbox?mode=ops', headers: { authorization: 'Bearer admin_v251_test_secret' } },
+      rateStore503Res
+    );
+    setProcessOutboxTestDeps(null);
+
+    assert(
+      nonAdmin403Res.statusCode === 403 &&
+        rateLimited429Res.statusCode === 429 &&
+        Number(rateLimited429Res.headers['Retry-After']) >= 1 &&
+        getReplay405Res.statusCode === 405 &&
+        getDiscardMutate405Res.statusCode === 405 &&
+        rateStore503Res.statusCode === 503,
+      'JWT comum retorna 403, Rate Limit retorna 429 com Retry-After e 503 fail-closed, e GET mutante em replay/discard retorna 405',
+      JSON.stringify({
+        c403: nonAdmin403Res.statusCode,
+        c429: rateLimited429Res.statusCode,
+        retryAfter: rateLimited429Res.headers['Retry-After'],
+        replayGet: getReplay405Res.statusCode,
+        discardGet: getDiscardMutate405Res.statusCode,
+        c503: rateStore503Res.statusCode,
+      })
+    );
+
+    // -------------------------------------------------------------------------
+    // 13. Concorrência de Workers (Lock 409) & Idempotência Multi-Execução
+    // -------------------------------------------------------------------------
+    console.log('\n📋 13. Concorrência Entre Workers (Lock 409) & Idempotência Multi-Execução');
+
+    const dbConcurrent = await setupIsolatedDatabase();
+    try {
+      const sbConc = createPgSupabaseAdapter(dbConcurrent);
+      await dbConcurrent.query(`INSERT INTO auth.users (id, email) VALUES ($1, 'conc@fatosbr.local')`, [USER_ACTIVE]);
+      await dbConcurrent.query(
+        `INSERT INTO public.profiles (id, user_id, name, status, is_active) VALUES ($1, $1, 'Conc', 'ACTIVE', true)`,
+        [USER_ACTIVE]
+      );
+      await dbConcurrent.query(`INSERT INTO public.user_preferences (id, email_breaking_alerts) VALUES ($1, true)`, [USER_ACTIVE]);
+      await dbConcurrent.query(`INSERT INTO public.user_entity_follows (user_id, entity_id) VALUES ($1, 'ent-conc')`, [USER_ACTIVE]);
+      await dbConcurrent.query(
+        `INSERT INTO public.subscriptions (user_id, plan, status, current_period_end) VALUES ($1, 'PRO', 'ACTIVE', $2)`,
+        [USER_ACTIVE, futureIso]
+      );
+      await dbConcurrent.query(
+        `INSERT INTO public.user_settings (user_id, is_suspended, account_controls, notification_settings) VALUES ($1, false, '{}'::jsonb, '{"urgentEvents":true,"entityUpdates":true}'::jsonb)`,
+        [USER_ACTIVE]
+      );
+      await enqueueNotificationOutbox(
+        {
+          eventId: 'evt-conc-1',
+          title: 'Evento Concorrência Idempotente',
+          relevanceScore: 95,
+          entityIds: ['ent-conc'],
+        },
+        { queryFn: (sql, params) => dbConcurrent.query(sql, params) }
+      );
+
+      setNotificationEngineTestDeps({
+        isPostgresConfigured: () => true,
+        executeSql: (sql, params) => dbConcurrent.query(sql, params),
+        getServerSupabase: () => sbConc as any,
+      });
+      setDistributedLockTestDeps({
+        isPostgresConfigured: () => true,
+        executeSql: (sql, params) => dbConcurrent.query(sql, params),
+        getServerSupabase: () => sbConc as any,
+      });
+      setNotificationOutboxTestDeps({
+        isPostgresConfigured: () => true,
+        executeSql: (sql, params) => dbConcurrent.query(sql, params),
+        getServerSupabase: () => sbConc as any,
+        dispatchFn: async (input, opts) => {
+          // Simula atraso pequeno no worker 1 enquanto worker 2 tenta adquirir lock
+          await new Promise((r) => setTimeout(r, 40));
+          return notificationEngine.dispatchSegmentedNotificationsForEvent(input, opts);
+        },
+      });
+
+      const worker1Res = createMockRes();
+      const worker2Res = createMockRes();
+      await Promise.all([
+        processOutboxHandler(
+          { method: 'POST', url: '/api/notifications/process-outbox', headers: { authorization: 'Bearer cron_v251_test_secret' }, body: { limit: 5 } },
+          worker1Res
+        ),
+        (async () => {
+          await new Promise((r) => setTimeout(r, 10));
+          return processOutboxHandler(
+            { method: 'POST', url: '/api/notifications/process-outbox', headers: { authorization: 'Bearer cron_v251_test_secret' }, body: { limit: 5 } },
+            worker2Res
+          );
+        })(),
+      ]);
+
+      // Segunda execução sequencial após conclusão não deve duplicar notificações
+      const worker3Res = createMockRes();
+      await processOutboxHandler(
+        { method: 'POST', url: '/api/notifications/process-outbox', headers: { authorization: 'Bearer cron_v251_test_secret' }, body: { limit: 5 } },
+        worker3Res
+      );
+
+      const concNotifs = await dbConcurrent.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM public.notifications`);
+      const statuses = [worker1Res.statusCode, worker2Res.statusCode].sort();
+
+      assert(
+        statuses[0] === 200 &&
+          statuses[1] === 409 &&
+          worker3Res.statusCode === 200 &&
+          worker3Res.json()?.notificationsCreated === 0 &&
+          worker1Res.json()?.runRecorded === true &&
+          concNotifs.rows[0].cnt === 1,
+        'Concorrência garante 1 vencedor (200) + 1 bloqueado (409), runRecorded=true e zero notificações duplicadas em reexecução',
+        JSON.stringify({ statuses, w1: worker1Res.json()?.runRecorded, w3Created: worker3Res.json()?.notificationsCreated, concNotifs: concNotifs.rows[0].cnt })
+      );
+    } finally {
+      await dbConcurrent.close();
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. Propagação de Erro RPC Silencioso (completeOutboxItemCompat / recordOutboxJobRun)
+    // -------------------------------------------------------------------------
+    console.log('\n📋 14. Propagação de Falha de Persistência RPC & Retorno de recordOutboxJobRun');
+
+    let failCalls = 0;
+    const brokenRpcSb: any = {
+      rpc: async (fnName: string) => {
+        if (fnName === 'claim_notification_outbox_batch') {
+          return {
+            data: [
+              {
+                id: 'rpc-err-item-1',
+                dedup_key: 'event:rpc-err-1',
+                event_id: 'rpc-err-1',
+                event_type: 'NEWS_HIGH_RELEVANCE',
+                payload: { eventId: 'rpc-err-1', title: 'Teste Erro RPC', relevanceScore: 90, entityIds: ['e1'] },
+                status: 'PROCESSING',
+                attempts: 1,
+                max_attempts: 5,
+                next_retry_at: new Date().toISOString(),
+                created_at: new Date().toISOString(),
+              },
+            ],
+            error: null,
+          };
+        }
+        if (fnName === 'complete_notification_outbox_item') {
+          return { data: null, error: { code: '57P01', message: 'PG_CONNECTION_DROPPED_ON_COMPLETE' } };
+        }
+        if (fnName === 'fail_notification_outbox_item') {
+          failCalls++;
+          return { data: { status: 'FAILED' }, error: null };
+        }
+        if (fnName === 'record_outbox_job_run') {
+          return { data: null, error: { code: '57P01', message: 'PG_DOWN' } };
+        }
+        return { data: null, error: null };
+      },
+    };
+
+    setNotificationOutboxTestDeps({
+      isPostgresConfigured: () => false,
+      getServerSupabase: () => brokenRpcSb,
+      dispatchFn: async () => ({
+        targetedUsers: 1,
+        created: 1,
+        duplicatesSkipped: 0,
+        preferencesSkipped: 0,
+        accessBlockedSkipped: 0,
+        floodCappedSkipped: 0,
+        errors: 0,
+        notifications: [],
+        errorDetails: [],
+      }),
+    });
+
+    const rpcErrBatch = await processNotificationOutboxBatch({ limit: 1, maxAgeHours: 72 });
+    const runRecordedFailed = await recordOutboxJobRun({
+      runId: 'run_rpc_fail',
+      mode: 'process',
+      dryRun: false,
+      startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      durationMs: 10,
+      limit: 1,
+      maxBatches: 1,
+      batchesExecuted: 1,
+      claimed: 1,
+      completed: 0,
+      retried: 1,
+      deadLettered: 0,
+      discarded: 0,
+      notificationsCreated: 0,
+      duplicatesSkipped: 0,
+      preferencesSkipped: 0,
+      accessBlockedSkipped: 0,
+      floodCappedSkipped: 0,
+      partialFailuresCount: 0,
+      errorsCount: 1,
+    });
+
+    assert(
+      rpcErrBatch.completed === 0 &&
+        rpcErrBatch.retried === 1 &&
+        failCalls === 1 &&
+        rpcErrBatch.errors.some((e) => e.includes('PG_CONNECTION_DROPPED_ON_COMPLETE')) &&
+        runRecordedFailed === false,
+      'Erro real em complete_notification_outbox_item não é engolido, aciona fail fallback e recordOutboxJobRun sinaliza false',
+      JSON.stringify({ rpcErrBatch, failCalls, runRecordedFailed })
+    );
   } finally {
+    setTestRateLimiterStore(null);
     setNotificationEngineTestDeps(null);
     setNotificationOutboxTestDeps(null);
     setDistributedLockTestDeps(null);
@@ -948,6 +1372,8 @@ async function main() {
     else process.env.CRON_SECRET = savedCron;
     if (savedAdmin === undefined) delete process.env.ADMIN_SECRET;
     else process.env.ADMIN_SECRET = savedAdmin;
+    if (savedTestMode === undefined) delete process.env.FATOSBR_TEST_MODE;
+    else process.env.FATOSBR_TEST_MODE = savedTestMode;
     await db.close();
   }
 

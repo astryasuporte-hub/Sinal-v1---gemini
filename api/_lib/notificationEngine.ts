@@ -216,6 +216,15 @@ function maskUserIdForLog(userId: string): string {
   return `usr_${clean.slice(0, 4)}…${clean.slice(-4)}`;
 }
 
+function chunkArray<T>(items: T[], chunkSize = 100): T[][] {
+  if (items.length <= chunkSize) return items.length ? [items] : [];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
 function checkAccountControlMarkers(row: any, nowMs: number): string | null {
   if (!row || typeof row !== 'object') return null;
 
@@ -279,64 +288,71 @@ async function fetchUserAlertPreferences(
   const prefByUser = new Map<string, any>();
   const settingsByUser = new Map<string, any>();
 
-  // 1. Consulta public.user_preferences (tenta com notification_settings; se ausente, lê colunas base sem falhar)
+  // 1. Consulta public.user_preferences em lotes (tenta com notification_settings; se ausente, lê colunas base sem falhar)
   let prefErrorMsg: string | null = null;
   let prefAvailable = false;
+  const userIdChunks = chunkArray(userIds, 100);
   try {
-    let { data: prefRows, error: prefErr } = await (supabase as any)
-      .from('user_preferences')
-      .select('id, email_breaking_alerts, email_morning_briefing, email_evening_briefing, notification_settings')
-      .in('id', userIds);
-
-    if (prefErr && isMissingColumnError(prefErr)) {
-      const retry = await (supabase as any)
+    for (const chunk of userIdChunks) {
+      let { data: prefRows, error: prefErr } = await (supabase as any)
         .from('user_preferences')
-        .select('id, email_breaking_alerts, email_morning_briefing, email_evening_briefing')
-        .in('id', userIds);
-      prefRows = retry.data;
-      prefErr = retry.error;
-    }
+        .select('id, email_breaking_alerts, email_morning_briefing, email_evening_briefing, notification_settings')
+        .in('id', chunk);
 
-    if (prefErr) {
-      if (!isMissingRelationError(prefErr)) {
-        prefErrorMsg = prefErr.message || 'Erro ao consultar user_preferences';
+      if (prefErr && isMissingColumnError(prefErr)) {
+        const retry = await (supabase as any)
+          .from('user_preferences')
+          .select('id, email_breaking_alerts, email_morning_briefing, email_evening_briefing')
+          .in('id', chunk);
+        prefRows = retry.data;
+        prefErr = retry.error;
       }
-    } else {
-      prefAvailable = true;
-      for (const row of prefRows || []) {
-        if (row?.id) prefByUser.set(String(row.id), row);
+
+      if (prefErr) {
+        if (!isMissingRelationError(prefErr)) {
+          prefErrorMsg = prefErr.message || 'Erro ao consultar user_preferences';
+        }
+        break;
+      } else {
+        prefAvailable = true;
+        for (const row of prefRows || []) {
+          if (row?.id) prefByUser.set(String(row.id), row);
+        }
       }
     }
   } catch (err: any) {
     prefErrorMsg = err?.message || 'Exceção ao consultar user_preferences';
   }
 
-  // 2. Consulta armazenamento canônico em public.user_settings (inclui account_controls quando presente)
+  // 2. Consulta armazenamento canônico em public.user_settings em lotes (inclui account_controls quando presente)
   let settingsErrorMsg: string | null = null;
   let settingsAvailable = false;
   try {
-    let { data: settingsRows, error: settingsErr } = await (supabase as any)
-      .from('user_settings')
-      .select('*')
-      .in('user_id', userIds);
-
-    if (settingsErr && isMissingColumnError(settingsErr)) {
-      const retry = await (supabase as any)
+    for (const chunk of userIdChunks) {
+      let { data: settingsRows, error: settingsErr } = await (supabase as any)
         .from('user_settings')
-        .select('user_id, email_breaking_alerts, notification_settings')
-        .in('user_id', userIds);
-      settingsRows = retry.data;
-      settingsErr = retry.error;
-    }
+        .select('*')
+        .in('user_id', chunk);
 
-    if (settingsErr) {
-      if (!isMissingRelationError(settingsErr)) {
-        settingsErrorMsg = settingsErr.message || 'Erro ao consultar user_settings';
+      if (settingsErr && isMissingColumnError(settingsErr)) {
+        const retry = await (supabase as any)
+          .from('user_settings')
+          .select('user_id, email_breaking_alerts, notification_settings')
+          .in('user_id', chunk);
+        settingsRows = retry.data;
+        settingsErr = retry.error;
       }
-    } else {
-      settingsAvailable = true;
-      for (const row of settingsRows || []) {
-        if (row?.user_id) settingsByUser.set(String(row.user_id), row);
+
+      if (settingsErr) {
+        if (!isMissingRelationError(settingsErr)) {
+          settingsErrorMsg = settingsErr.message || 'Erro ao consultar user_settings';
+        }
+        break;
+      } else {
+        settingsAvailable = true;
+        for (const row of settingsRows || []) {
+          if (row?.user_id) settingsByUser.set(String(row.user_id), row);
+        }
       }
     }
   } catch (err: any) {
@@ -398,14 +414,16 @@ async function evaluateUsersNotificationAccess(
     }
   } else if (typeof supabase?.schema === 'function') {
     try {
-      const { data: roleRows } = await supabase
-        .schema('internal')
-        .from('user_roles')
-        .select('user_id, role')
-        .in('user_id', userIds)
-        .in('role', ['admin', 'super_admin']);
-      for (const r of roleRows || []) {
-        if (r?.user_id) adminUsers.add(String(r.user_id));
+      for (const chunk of chunkArray(userIds, 100)) {
+        const { data: roleRows } = await supabase
+          .schema('internal')
+          .from('user_roles')
+          .select('user_id, role')
+          .in('user_id', chunk)
+          .in('role', ['admin', 'super_admin']);
+        for (const r of roleRows || []) {
+          if (r?.user_id) adminUsers.add(String(r.user_id));
+        }
       }
     } catch {}
   }
@@ -444,25 +462,28 @@ async function evaluateUsersNotificationAccess(
     }
   } else {
     try {
-      let { data: profRows, error: profErr } = await supabase
-        .from('profiles')
-        .select('*')
-        .in('user_id', userIds);
+      for (const chunk of chunkArray(userIds, 100)) {
+        let { data: profRows, error: profErr } = await supabase
+          .from('profiles')
+          .select('*')
+          .in('user_id', chunk);
 
-      if (profErr && isMissingColumnError(profErr)) {
-        const retry = await supabase.from('profiles').select('*').in('id', userIds);
-        profRows = retry.data;
-        profErr = retry.error;
-      }
-
-      if (profErr) {
-        if (!isMissingRelationError(profErr)) {
-          profilesError = profErr.message || 'Erro ao consultar public.profiles';
+        if (profErr && isMissingColumnError(profErr)) {
+          const retry = await supabase.from('profiles').select('*').in('id', chunk);
+          profRows = retry.data;
+          profErr = retry.error;
         }
-      } else {
-        for (const r of profRows || []) {
-          const uid = String(r?.user_id || r?.id || '');
-          if (uid) profileByUser.set(uid, r);
+
+        if (profErr) {
+          if (!isMissingRelationError(profErr)) {
+            profilesError = profErr.message || 'Erro ao consultar public.profiles';
+          }
+          break;
+        } else {
+          for (const r of profRows || []) {
+            const uid = String(r?.user_id || r?.id || '');
+            if (uid) profileByUser.set(uid, r);
+          }
         }
       }
     } catch (err: any) {
@@ -504,19 +525,28 @@ async function evaluateUsersNotificationAccess(
     }
   } else {
     try {
-      let subQuery = supabase.from('subscriptions').select('*').in('user_id', userIds);
-      if (typeof subQuery?.order === 'function') {
-        subQuery = subQuery.order('updated_at', { ascending: false });
-      }
-      const { data: subRows, error: sErr } = await subQuery;
-      if (sErr) {
-        if (!isMissingRelationError(sErr)) {
-          subError = sErr.message || 'Erro ao consultar public.subscriptions';
+      const allSubRows: any[] = [];
+      for (const chunk of chunkArray(userIds, 100)) {
+        let subQuery = supabase.from('subscriptions').select('*').in('user_id', chunk);
+        if (typeof subQuery?.order === 'function') {
+          subQuery = subQuery.order('updated_at', { ascending: false });
         }
-      } else {
-        // Se mock mínimo retornar array vazio e não houver nenhuma assinatura nem perfil, tratamos como opcional
-        subscriptionsTableAvailable = Array.isArray(subRows) && subRows.length > 0;
-        const sorted = [...(subRows || [])].sort(
+        const { data: subRows, error: sErr } = await subQuery;
+        if (sErr) {
+          if (!isMissingRelationError(sErr)) {
+            subError = sErr.message || 'Erro ao consultar public.subscriptions';
+          }
+          break;
+        }
+        if (Array.isArray(subRows)) {
+          allSubRows.push(...subRows);
+        }
+      }
+      if (!subError) {
+        // Quando há assinaturas reais OU perfis persistidos, a avaliação de assinatura/trial é obrigatória;
+        // mantém compatibilidade com mocks mínimos sem tabelas (profileByUser vazio e subRows vazio).
+        subscriptionsTableAvailable = allSubRows.length > 0 || profileByUser.size > 0;
+        const sorted = [...allSubRows].sort(
           (a: any, b: any) =>
             Date.parse(b?.updated_at || b?.created_at || 0) -
             Date.parse(a?.updated_at || a?.created_at || 0)
@@ -539,20 +569,33 @@ async function evaluateUsersNotificationAccess(
 
   // Âncora opcional em auth.users.created_at para usuários sem linha explícita em subscriptions
   const authCreatedAtByUser = new Map<string, string>();
-  if (subscriptionsTableAvailable && pgConfigured()) {
+  if (subscriptionsTableAvailable) {
     const usersWithoutSub = userIds.filter((uid) => !subByUser.has(uid));
     if (usersWithoutSub.length > 0) {
-      try {
-        const authRes = await runSql(
-          `SELECT id::text AS id, created_at FROM auth.users WHERE id::text = ANY($1::text[])`,
-          [usersWithoutSub]
-        );
-        for (const r of authRes.rows || []) {
-          if (r?.id && r?.created_at) {
-            authCreatedAtByUser.set(String(r.id), new Date(r.created_at).toISOString());
+      if (pgConfigured()) {
+        try {
+          const authRes = await runSql(
+            `SELECT id::text AS id, created_at FROM auth.users WHERE id::text = ANY($1::text[])`,
+            [usersWithoutSub]
+          );
+          for (const r of authRes.rows || []) {
+            if (r?.id && r?.created_at) {
+              authCreatedAtByUser.set(String(r.id), new Date(r.created_at).toISOString());
+            }
           }
+        } catch {}
+      } else if (typeof supabase?.auth?.admin?.getUserById === 'function') {
+        for (const uid of usersWithoutSub) {
+          if (profileByUser.get(uid)?.created_at) continue;
+          try {
+            const authUserRes = await supabase.auth.admin.getUserById(uid);
+            const createdAt = authUserRes?.data?.user?.created_at;
+            if (createdAt) {
+              authCreatedAtByUser.set(uid, new Date(createdAt).toISOString());
+            }
+          } catch {}
         }
-      } catch {}
+      }
     }
   }
 
@@ -653,24 +696,26 @@ async function fetchRecentNotificationCountsByUser(
 
   try {
     const supabase = getSb() as any;
-    let query = supabase
-      .from('notifications')
-      .select('user_id, created_at')
-      .in('user_id', userIds);
-    if (typeof query?.gte === 'function') {
-      query = query.gte('created_at', cutoffIso);
-    }
-    const { data, error } = await query;
-    if (!error && Array.isArray(data)) {
-      const cutoffMs = Date.parse(cutoffIso);
-      for (const row of data) {
-        const uid = row?.user_id ? String(row.user_id) : '';
-        if (!uid) continue;
-        if (row?.created_at) {
-          const ts = Date.parse(String(row.created_at));
-          if (Number.isFinite(ts) && ts < cutoffMs) continue;
+    const cutoffMs = Date.parse(cutoffIso);
+    for (const chunk of chunkArray(userIds, 100)) {
+      let query = supabase
+        .from('notifications')
+        .select('user_id, created_at')
+        .in('user_id', chunk);
+      if (typeof query?.gte === 'function') {
+        query = query.gte('created_at', cutoffIso);
+      }
+      const { data, error } = await query;
+      if (!error && Array.isArray(data)) {
+        for (const row of data) {
+          const uid = row?.user_id ? String(row.user_id) : '';
+          if (!uid) continue;
+          if (row?.created_at) {
+            const ts = Date.parse(String(row.created_at));
+            if (Number.isFinite(ts) && ts < cutoffMs) continue;
+          }
+          counts.set(uid, (counts.get(uid) || 0) + 1);
         }
-        counts.set(uid, (counts.get(uid) || 0) + 1);
       }
     }
   } catch {}
@@ -731,27 +776,29 @@ async function checkExistingEventNotificationsForUsers(
 
   try {
     const supabase = getSb() as any;
-    let { data, error } = await supabase
-      .from('notifications')
-      .select('user_id, category')
-      .in('user_id', userIds)
-      .eq('event_id', eventId)
-      .eq('event_revision', eventRevision);
-
-    if (error && isMissingColumnError(error)) {
-      const retry = await supabase
+    for (const chunk of chunkArray(userIds, 100)) {
+      let { data, error } = await supabase
         .from('notifications')
         .select('user_id, category')
-        .in('user_id', userIds)
-        .eq('event_id', eventId);
-      data = retry.data;
-      error = retry.error;
-    }
+        .in('user_id', chunk)
+        .eq('event_id', eventId)
+        .eq('event_revision', eventRevision);
 
-    if (!error && Array.isArray(data)) {
-      for (const r of data) {
-        if (r?.user_id && r?.category) {
-          existingKeys.add(`${r.user_id}:${r.category}`);
+      if (error && isMissingColumnError(error)) {
+        const retry = await supabase
+          .from('notifications')
+          .select('user_id, category')
+          .in('user_id', chunk)
+          .eq('event_id', eventId);
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (!error && Array.isArray(data)) {
+        for (const r of data) {
+          if (r?.user_id && r?.category) {
+            existingKeys.add(`${r.user_id}:${r.category}`);
+          }
         }
       }
     }

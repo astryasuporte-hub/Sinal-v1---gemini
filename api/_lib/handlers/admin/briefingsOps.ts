@@ -34,6 +34,7 @@ export interface BriefingOpsSnapshot {
     resendWebhookSecretConfigured: boolean;
     cronSecretConfigured: boolean;
     cronBriefingsEnabledInVercel: boolean;
+    outboxWorkerReady?: boolean;
     activeLocks: string[];
   };
   briefingsSummary: {
@@ -72,6 +73,8 @@ export interface BriefingOpsSnapshot {
     deadLetter: number;
     completed: number;
     discarded?: number;
+    staleProcessing?: number;
+    oldestPendingAgeHours?: number;
   };
   recentBriefings: Array<{
     id: string;
@@ -415,6 +418,7 @@ export default async function handler(req: any, res: any) {
         ),
         cronSecretConfigured: Boolean(process.env.CRON_SECRET && process.env.CRON_SECRET.trim()),
         cronBriefingsEnabledInVercel: false,
+        outboxWorkerReady: Boolean(process.env.CRON_SECRET && process.env.CRON_SECRET.trim()),
         activeLocks: dbActiveLocks,
       },
       briefingsSummary: {
@@ -453,6 +457,10 @@ export default async function handler(req: any, res: any) {
         deadLetter: Number(os.deadLetter || 0),
         completed: Number(os.completed || 0),
         discarded: Number(os.discarded || 0),
+        ...(os.staleProcessing !== undefined ? { staleProcessing: Number(os.staleProcessing || 0) } : {}),
+        ...(os.oldestPendingAgeHours !== undefined
+          ? { oldestPendingAgeHours: Number(os.oldestPendingAgeHours || 0) }
+          : {}),
       },
       recentBriefings: recentBriefingRows.slice(0, 20).map((b) => ({
         id: String(b.id),
