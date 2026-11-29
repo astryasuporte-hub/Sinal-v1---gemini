@@ -24,6 +24,7 @@ import {
 import {
   adminService,
   BriefingOpsSnapshotDto,
+  formatOutboxErrorMessage,
   OutboxActionResultDto,
   OutboxOpsSnapshotDto
 } from '../services/adminService';
@@ -46,7 +47,13 @@ const STATUS_BADGE_MAP: Record<string, { label: string; cls: string }> = {
 };
 
 type PendingConfirmation =
-  | { type: 'discard_obsolete'; matchedCount: number; maxAgeHours: number }
+  | {
+      type: 'discard_obsolete';
+      matchedCount: number;
+      preservedByEditorialCount: number;
+      maxAgeHours: number;
+      limit: number;
+    }
   | { type: 'replay'; matchedCount: number; limit: number }
   | { type: 'process'; limit: number; maxAgeHours: number }
   | null;
@@ -76,7 +83,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
     ]);
 
     if (!briefingRes.success || !briefingRes.snapshot) {
-      setError(briefingRes.error || 'Não foi possível carregar os dados operacionais.');
+      setError(formatOutboxErrorMessage(briefingRes.error || 'Não foi possível carregar os dados operacionais.'));
       setLoading(false);
       return;
     }
@@ -86,7 +93,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
     if (outboxRes.success && outboxRes.snapshot) {
       setOutboxOps(outboxRes.snapshot);
     } else {
-      setOutboxError(outboxRes.error || 'Telemetria detalhada da outbox indisponível.');
+      setOutboxError(formatOutboxErrorMessage(outboxRes.error || 'Telemetria detalhada da outbox indisponível.'));
     }
 
     setLoading(false);
@@ -99,7 +106,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
   const executeOutboxAction = async (
     label: string,
     payload: Parameters<typeof adminService.runOutboxAdminAction>[0],
-    options?: { clearConfirm?: boolean; refreshAfter?: boolean }
+    options?: { clearConfirm?: boolean; refreshAfter?: boolean; openConfirmOnDryRun?: boolean }
   ) => {
     setRunningAction(label);
     setActionError(null);
@@ -111,24 +118,27 @@ export const AdminBriefingOpsPanel: React.FC = () => {
     setRunningAction(null);
 
     if (!res.success || !res.result) {
-      setActionError(res.error || 'Falha ao executar ação administrativa na outbox.');
+      setActionError(formatOutboxErrorMessage(res.error || 'Falha ao executar ação administrativa na outbox.'));
       return;
     }
 
     setActionResult(res.result);
 
-    if (res.result.mode === 'discard_obsolete' && res.result.dryRun) {
+    if (res.result.mode === 'discard_obsolete' && res.result.dryRun && options?.openConfirmOnDryRun) {
       const matched = Number(res.result.discardResult?.matchedCount || 0);
+      const preserved = Number(res.result.discardResult?.preservedByEditorialCount || 0);
       if (matched > 0) {
         setPendingConfirm({
           type: 'discard_obsolete',
           matchedCount: matched,
+          preservedByEditorialCount: preserved,
           maxAgeHours: res.result.discardResult?.maxAgeHours ?? maxAgeHours,
+          limit: 100,
         });
       } else {
         setPendingConfirm(null);
       }
-    } else if (res.result.mode === 'replay' && res.result.dryRun) {
+    } else if (res.result.mode === 'replay' && res.result.dryRun && options?.openConfirmOnDryRun) {
       const matched = Number(res.result.replayResult?.matchedCount || 0);
       if (matched > 0) {
         setPendingConfirm({
@@ -147,6 +157,24 @@ export const AdminBriefingOpsPanel: React.FC = () => {
   };
 
   const outboxSummary = outboxOps?.summary || snapshot?.outboxSummary;
+  const recentRuns = outboxOps?.recentRuns || [];
+
+  const historicalDedupSkipped = recentRuns.reduce(
+    (acc, run) => acc + Number(run.duplicatesSkipped ?? 0),
+    0
+  );
+  const historicalPrefSkipped = recentRuns.reduce(
+    (acc, run) => acc + Number(run.preferencesSkipped ?? 0),
+    0
+  );
+  const historicalAccessSkipped = recentRuns.reduce(
+    (acc, run) => acc + Number(run.accessBlockedSkipped ?? 0),
+    0
+  );
+  const historicalFloodSkipped = recentRuns.reduce(
+    (acc, run) => acc + Number(run.floodCappedSkipped ?? 0),
+    0
+  );
 
   return (
     <div className="p-4 sm:p-5 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-5">
@@ -276,16 +304,16 @@ export const AdminBriefingOpsPanel: React.FC = () => {
             </div>
           )}
 
-          {/* Painel Operacional da Notification Outbox (V2.5.1) */}
+          {/* Central de Notificações & Notification Outbox (V2.5.1) */}
           <div className="p-4 rounded-xl bg-[#0a0e17] border border-[#182136] space-y-4">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-[#182136]">
               <div>
                 <h4 className="text-xs sm:text-sm font-bold text-white flex items-center gap-2">
                   <Inbox className="w-4 h-4 text-emerald-400 shrink-0" />
-                  <span>Notification Outbox — Fila, Auditoria & Controles Seguros</span>
+                  <span>Notification Outbox — Central de Notificações</span>
                 </h4>
                 <p className="text-[11px] text-zinc-400 mt-0.5">
-                  Ações iniciam em simulação (Dry-Run). Operações mutantes exigem confirmação explícita com limite por lote.
+                  Inspeção sem efeitos colaterais (Dry-Run), proteção editorial de relevância e confirmação obrigatória com registro de auditoria.
                 </p>
               </div>
 
@@ -305,7 +333,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                 </label>
 
                 <label className="inline-flex items-center gap-1.5 text-zinc-400 font-mono">
-                  <span>Obsoletos &gt;</span>
+                  <span>Janela obsoletos &gt;</span>
                   <select
                     value={maxAgeHours}
                     onChange={(e) => setMaxAgeHours(Number(e.target.value) || 72)}
@@ -317,6 +345,16 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                     <option value={120}>120h</option>
                   </select>
                 </label>
+
+                <button
+                  type="button"
+                  disabled={loading || Boolean(runningAction)}
+                  onClick={() => void loadSnapshot()}
+                  className="px-2.5 py-1 rounded-lg bg-[#141a2b] hover:bg-[#1b233a] border border-[#273454] text-[11px] font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+                  <span>Atualizar estatísticas</span>
+                </button>
               </div>
             </div>
 
@@ -346,7 +384,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                 <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
                   <div className="text-[10px] text-zinc-400">Concluídos</div>
                   <div className="text-base font-bold text-emerald-300">{outboxSummary.completed}</div>
-                  <div className="text-[10px] text-zinc-500">Entregues/Ok</div>
+                  <div className="text-[10px] text-zinc-500">Notificações: {snapshot.notificationsSummary.totalProcessed}</div>
                 </div>
                 <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
                   <div className="text-[10px] text-zinc-400">Falhas (Retry)</div>
@@ -366,7 +404,37 @@ export const AdminBriefingOpsPanel: React.FC = () => {
               </div>
             )}
 
-            {/* Barra de Controles Seguros */}
+            {/* Estatísticas de Deduplicação & Filtragem por Preferências / Elegibilidade */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11px] font-mono tabular-nums">
+              <div className="p-3 rounded-lg bg-[#111625] border border-[#1a2236] space-y-1">
+                <div className="text-[10px] text-zinc-400 uppercase tracking-wider">
+                  Deduplicação & Idempotência
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-zinc-200">
+                  <span>Duplicatas evitadas (histórico): <strong>{historicalDedupSkipped}</strong></span>
+                  <span>Última simulação/lote: <strong>{actionResult?.duplicatesSkipped ?? 0}</strong></span>
+                </div>
+                <div className="text-[10px] text-zinc-500">
+                  Chave única por usuário, tipo, evento e revisão + outbox dedup_key.
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-[#111625] border border-[#1a2236] space-y-1">
+                <div className="text-[10px] text-zinc-400 uppercase tracking-wider">
+                  Filtragem por Preferências, Acesso & Anti-Flood
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-zinc-200">
+                  <span>Preferências: <strong>{historicalPrefSkipped}</strong> (+{actionResult?.preferencesSkipped ?? 0})</span>
+                  <span>Acesso/Trial: <strong>{historicalAccessSkipped}</strong> (+{actionResult?.accessBlockedSkipped ?? 0})</span>
+                  <span>Anti-Flood: <strong>{historicalFloodSkipped}</strong> (+{actionResult?.floodCappedSkipped ?? 0})</span>
+                </div>
+                <div className="text-[10px] text-zinc-500">
+                  Proteção editorial ativa no descarte ({actionResult?.editorialProtectedCount ?? actionResult?.discardResult?.preservedByEditorialCount ?? 0} protegidos na última verificação).
+                </div>
+              </div>
+            </div>
+
+            {/* Barra dos 5 Controles de Ação da Fila (+ Atualizar estatísticas acima = 6 controles) */}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -386,7 +454,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                 className="px-3 py-1.5 rounded-lg bg-[#141a2b] hover:bg-[#1b233a] border border-[#273454] text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
               >
                 <Eye className="w-3.5 h-3.5 text-emerald-400" />
-                <span>{runningAction === 'preview' ? 'Simulando...' : 'Simular Preview (Dry-Run)'}</span>
+                <span>{runningAction === 'preview' ? 'Simulando...' : 'Pré-visualizar'}</span>
               </button>
 
               <button
@@ -400,34 +468,14 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                       dryRun: true,
                       maxAgeHours,
                       limit: 100,
-                    }
+                    },
+                    { clearConfirm: true }
                   )
                 }
                 className="px-3 py-1.5 rounded-lg bg-[#141a2b] hover:bg-[#1b233a] border border-[#273454] text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
               >
                 <Archive className="w-3.5 h-3.5 text-amber-400" />
-                <span>{runningAction === 'discard_dry' ? 'Auditando...' : 'Auditar Obsoletos (Dry-Run)'}</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={Boolean(runningAction)}
-                onClick={() =>
-                  void executeOutboxAction(
-                    'replay_dry',
-                    {
-                      mode: 'replay',
-                      dryRun: true,
-                      includeFailed: true,
-                      includeDeadLetter: true,
-                      limit: Math.min(25, actionLimit),
-                    }
-                  )
-                }
-                className="px-3 py-1.5 rounded-lg bg-[#141a2b] hover:bg-[#1b233a] border border-[#273454] text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
-              >
-                <RotateCcw className="w-3.5 h-3.5 text-sky-400" />
-                <span>{runningAction === 'replay_dry' ? 'Verificando...' : 'Simular Replay (Dry-Run)'}</span>
+                <span>{runningAction === 'discard_dry' ? 'Simulando...' : 'Simular descarte'}</span>
               </button>
 
               <button
@@ -443,32 +491,77 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                 className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-xs font-medium text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
               >
                 <Play className="w-3.5 h-3.5 text-emerald-300" />
-                <span>Preparar Lote Piloto</span>
+                <span>Processar lote</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(runningAction)}
+                onClick={() =>
+                  void executeOutboxAction(
+                    'replay_dry',
+                    {
+                      mode: 'replay',
+                      dryRun: true,
+                      includeFailed: true,
+                      includeDeadLetter: true,
+                      limit: Math.min(25, actionLimit),
+                    },
+                    { openConfirmOnDryRun: true }
+                  )
+                }
+                className="px-3 py-1.5 rounded-lg bg-[#141a2b] hover:bg-[#1b233a] border border-[#273454] text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-sky-400" />
+                <span>{runningAction === 'replay_dry' ? 'Verificando...' : 'Reprocessar falhas'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(runningAction)}
+                onClick={() =>
+                  void executeOutboxAction(
+                    'discard_confirm',
+                    {
+                      mode: 'discard_obsolete',
+                      dryRun: true,
+                      maxAgeHours,
+                      limit: 100,
+                    },
+                    { openConfirmOnDryRun: true }
+                  )
+                }
+                className="px-3 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/40 text-xs font-medium text-amber-200 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+              >
+                <Archive className="w-3.5 h-3.5 text-amber-300" />
+                <span>{runningAction === 'discard_confirm' ? 'Auditando...' : 'Descartar obsoletos'}</span>
               </button>
             </div>
 
             {/* Banner de Confirmação Explícita antes de Mutação */}
             {pendingConfirm && (
               <div className="p-3 rounded-lg bg-amber-950/30 border border-amber-700/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                <div className="text-amber-100">
+                <div className="text-amber-100 space-y-0.5">
                   {pendingConfirm.type === 'discard_obsolete' && (
-                    <span>
-                      Dry-run encontrou <strong>{pendingConfirm.matchedCount}</strong> item(ns) com mais de{' '}
-                      <strong>{pendingConfirm.maxAgeHours}h</strong>. Confirmar arquivamento seguro para{' '}
-                      <code className="font-mono">DISCARDED</code> (sem DELETE)?
-                    </span>
+                    <div>
+                      Auditoria prévia encontrou <strong>{pendingConfirm.matchedCount}</strong> item(ns) elegível(is) para descarte (&gt;{' '}
+                      <strong>{pendingConfirm.maxAgeHours}h</strong>, máx <strong>{pendingConfirm.limit}</strong> por ação) e preservou{' '}
+                      <strong>{pendingConfirm.preservedByEditorialCount}</strong> item(ns) por relevância editorial. Confirmar arquivamento seguro para{' '}
+                      <code className="font-mono">DISCARDED</code> com registro de auditoria?
+                    </div>
                   )}
                   {pendingConfirm.type === 'replay' && (
-                    <span>
-                      Dry-run encontrou <strong>{pendingConfirm.matchedCount}</strong> item(ns) elegíveis para replay (máx{' '}
-                      {pendingConfirm.limit}). Confirmar reenfileiramento?
-                    </span>
+                    <div>
+                      Verificação encontrou <strong>{pendingConfirm.matchedCount}</strong> item(ns) em FAILED/DEAD_LETTER (máximo de{' '}
+                      <strong>{pendingConfirm.limit}</strong> item(ns) neste lote). Confirmar reenfileiramento com auditoria em{' '}
+                      <code className="font-mono">internal.outbox_job_runs</code>?
+                    </div>
                   )}
                   {pendingConfirm.type === 'process' && (
-                    <span>
-                      Executar lote piloto controlado com no máximo <strong>{pendingConfirm.limit}</strong> item(ns) (1 lote,
-                      obsoletos &gt; {pendingConfirm.maxAgeHours}h arquivados e anti-flood ativo)?
-                    </span>
+                    <div>
+                      Confirmar processamento controlado de no máximo <strong>{pendingConfirm.limit}</strong> item(ns) (1 lote, proteção editorial acima de{' '}
+                      <strong>{pendingConfirm.maxAgeHours}h</strong>, anti-flood ativo e auditoria em <code className="font-mono">internal.outbox_job_runs</code>)?
+                    </div>
                   )}
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -490,7 +583,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                             mode: 'discard_obsolete',
                             dryRun: false,
                             maxAgeHours: pendingConfirm.maxAgeHours,
-                            limit: 100,
+                            limit: pendingConfirm.limit,
                           },
                           { clearConfirm: true, refreshAfter: true }
                         )
@@ -569,10 +662,16 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                 </div>
 
                 {actionResult.discardResult && (
-                  <div className="text-zinc-300">
-                    Correspondentes (&gt;{actionResult.discardResult.maxAgeHours}h):{' '}
-                    {actionResult.discardResult.matchedCount} · Arquivados:{' '}
-                    {actionResult.discardResult.discardedCount}
+                  <div className="text-zinc-300 flex flex-wrap gap-x-3 gap-y-0.5">
+                    <span>
+                      Elegíveis descarte (&gt;{actionResult.discardResult.maxAgeHours}h):{' '}
+                      {actionResult.discardResult.matchedCount}
+                    </span>
+                    <span>Arquivados: {actionResult.discardResult.discardedCount}</span>
+                    <span>
+                      Protegidos por relevância editorial:{' '}
+                      {actionResult.discardResult.preservedByEditorialCount ?? 0}
+                    </span>
                   </div>
                 )}
 
@@ -593,7 +692,16 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                     <span>Bloq. Acesso: {actionResult.accessBlockedSkipped ?? 0}</span>
                     <span>Anti-Flood: {actionResult.floodCappedSkipped ?? 0}</span>
                     <span>Obsoletos: {actionResult.discarded ?? 0}</span>
+                    <span>Prot. Editorial: {actionResult.editorialProtectedCount ?? 0}</span>
                     <span>DLQ: {actionResult.deadLettered ?? 0}</span>
+                  </div>
+                )}
+
+                {Array.isArray(actionResult.errors) && actionResult.errors.length > 0 && (
+                  <div className="text-red-300 text-[10px] space-y-0.5">
+                    {actionResult.errors.slice(0, 5).map((errText, idx) => (
+                      <div key={idx}>{formatOutboxErrorMessage(errText)}</div>
+                    ))}
                   </div>
                 )}
 
@@ -606,14 +714,26 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                           key={item.id}
                           className="flex flex-wrap items-center justify-between gap-2 p-2 rounded bg-[#0c111d] border border-[#1a2236] text-[10px]"
                         >
-                          <div className="text-zinc-200">
-                            <span className="font-bold">{item.eventId}</span>{' '}
-                            <span className="text-zinc-400">({item.ageHours.toFixed(1)}h)</span>
-                            {item.reason && <span className="text-zinc-400"> · {item.reason}</span>}
+                          <div className="text-zinc-200 space-y-0.5">
+                            <div>
+                              <span className="font-bold">{item.eventId}</span>{' '}
+                              <span className="text-zinc-400">
+                                ({item.ageHours.toFixed(1)}h · {item.ageBucket || 'N/A'}
+                                {item.relevanceScore !== undefined ? ` · Rel ${item.relevanceScore}` : ''})
+                              </span>
+                              {item.editorialProtected && (
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                  PROTEGIDO (RELEVÂNCIA)
+                                </span>
+                              )}
+                            </div>
+                            {item.reason && (
+                              <div className="text-zinc-400">{formatOutboxErrorMessage(item.reason)}</div>
+                            )}
                           </div>
                           <div className="flex items-center gap-2 text-zinc-400">
                             <span>
-                              Alvo {item.targetedUsers} · Prev. {item.estimatedDeliveries} · Bloq {item.estimatedBlockedByAccess}
+                              Alvo {item.targetedUsers} · Prev. {item.estimatedDeliveries} · Dup {item.estimatedDuplicates} · Pref {item.estimatedSkippedByPreferences} · Bloq {item.estimatedBlockedByAccess}
                             </span>
                             <span className={`px-1.5 py-0.5 rounded border ${badge.cls}`}>
                               {badge.label}
@@ -674,7 +794,9 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                           )}
                         </div>
                         {run.errorSummary && (
-                          <div className="text-red-300 text-[10px] break-all">{run.errorSummary}</div>
+                          <div className="text-red-300 text-[10px] break-words">
+                            {formatOutboxErrorMessage(run.errorSummary)}
+                          </div>
                         )}
                       </div>
                     ))}
@@ -721,8 +843,8 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                             )}
                           </div>
                           {(item.lastError || item.discardReason) && (
-                            <div className="text-red-300 text-[10px] break-all">
-                              {item.lastError || item.discardReason}
+                            <div className="text-red-300 text-[10px] break-words">
+                              {formatOutboxErrorMessage(item.lastError || item.discardReason)}
                             </div>
                           )}
                         </div>

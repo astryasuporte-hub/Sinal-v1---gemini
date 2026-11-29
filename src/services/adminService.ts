@@ -1045,6 +1045,10 @@ export interface OutboxPreviewItemDto {
   attempts: number;
   maxAttempts: number;
   ageHours: number;
+  ageBucket?: 'FRESH_24H' | 'RECENT_24_72H' | 'STALE_OVER_72H';
+  relevanceScore?: number;
+  editorialProtected?: boolean;
+  significantChangeReason?: string;
   predictedOutcome: 'PROCESS' | 'DISCARD_OBSOLETE' | 'DEAD_LETTER_INVALID' | 'ERROR';
   reason?: string;
   targetedUsers: number;
@@ -1064,6 +1068,7 @@ export interface OutboxActionResultDto {
   retried?: number;
   deadLettered?: number;
   discarded?: number;
+  editorialProtectedCount?: number;
   notificationsCreated?: number;
   duplicatesSkipped?: number;
   preferencesSkipped?: number;
@@ -1080,6 +1085,7 @@ export interface OutboxActionResultDto {
     maxAgeHours: number;
     matchedCount: number;
     discardedCount: number;
+    preservedByEditorialCount?: number;
     sampleIds: string[];
   };
   replayResult?: {
@@ -1089,6 +1095,46 @@ export interface OutboxActionResultDto {
     sampleIds: string[];
   };
   statsAfter?: OutboxStatsDto;
+}
+
+export function formatOutboxErrorMessage(rawError?: string | null): string {
+  const raw = String(rawError || '').trim();
+  if (!raw) return 'Sem erro registrado.';
+  const upper = raw.toUpperCase();
+  if (upper.includes('OUTBOX_WORKER_ALREADY_RUNNING')) {
+    return 'Já existe outra execução do worker da outbox em andamento. Aguarde alguns instantes e tente novamente.';
+  }
+  if (upper.includes('OUTBOX_LOCK_STORE_UNAVAILABLE') || upper.includes('LOCK_STORE_UNAVAILABLE')) {
+    return 'Trava distribuída indisponível no momento. A operação foi bloqueada por segurança (fail-closed).';
+  }
+  if (upper.includes('RATE_LIMIT_EXCEEDED')) {
+    return 'Limite temporário de requisições administrativas atingido. Aguarde antes de executar novamente.';
+  }
+  if (upper.includes('RATE_LIMIT_STORE_UNAVAILABLE')) {
+    return 'Serviço de controle de taxa indisponível no banco. Operação sensível bloqueada por segurança.';
+  }
+  if (upper.includes('ADMIN_REQUIRED_FOR_MODE') || upper.includes('FORBIDDEN')) {
+    return 'Acesso negado: esta operação exige uma sessão de administrador autenticada.';
+  }
+  if (upper.includes('UNAUTHORIZED')) {
+    return 'Sessão administrativa expirada ou ausente. Faça login novamente para continuar.';
+  }
+  if (upper.includes('INVALID_OUTBOX_PAYLOAD_JSON') || upper.includes('INVALID_OUTBOX_PAYLOAD_OBJECT')) {
+    return 'O conteúdo do alerta na fila está corrompido ou em formato inválido (enviado para Dead-Letter).';
+  }
+  if (upper.includes('MISSING_EVENT_ID') || upper.includes('MISSING_EVENT_TITLE')) {
+    return 'O alerta não possui identificador ou título do acontecimento válido.';
+  }
+  if (upper.includes('STALE_ALERT_AGE_EXCEEDED')) {
+    return `Alerta excedeu a janela de frescor configurada sem critério editorial de exceção (${raw}).`;
+  }
+  if (upper.includes('PRESERVED_BY_EDITORIAL_RELEVANCE')) {
+    return 'Preservado pelas regras editoriais de alta relevância (não descartado apenas pela idade).';
+  }
+  if (upper.includes('OUTBOX_STORE_UNAVAILABLE')) {
+    return 'Conexão com a fila da Notification Outbox indisponível no servidor.';
+  }
+  return raw;
 }
 
 export interface BriefingOpsSnapshotDto {

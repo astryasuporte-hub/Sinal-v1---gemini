@@ -981,7 +981,7 @@ CREATE POLICY "Usuário ou Super Admin edita o próprio perfil" ON public.profil
     { id: 'billing', label: 'Assinaturas & Cakto', shortLabel: 'Assinaturas', icon: CreditCard },
     { id: 'users', label: 'Usuários & Sessões', shortLabel: 'Usuários', icon: Users, badge: usersList.length || 1 },
     { id: 'sources', label: 'Fontes & Veículos', shortLabel: 'Fontes', icon: Layers, badge: sources.length },
-    { id: 'briefings', label: 'Briefings & E-mails', shortLabel: 'Briefings', icon: Mail },
+    { id: 'briefings', label: 'Briefings & Notificações', shortLabel: 'Notificações', icon: Mail },
     { id: 'webhooks', label: 'Webhooks Resend', shortLabel: 'Webhooks', icon: Activity, badge: 'Live' },
     {
       id: 'tickets',

@@ -229,6 +229,10 @@ export default async function handler(req: any, res: any) {
       body?.discardObsolete ?? urlObj.searchParams.get('discardObsolete'),
       true
     );
+    const ignoreEditorialProtection = parseBoolFlag(
+      body?.ignoreEditorialProtection ?? urlObj.searchParams.get('ignoreEditorialProtection'),
+      false
+    );
     const maxPerUserPerWindow = parseOptionalNumber(
       body?.maxPerUserPerWindow ?? urlObj.searchParams.get('maxPerUserPerWindow')
     );
@@ -267,6 +271,7 @@ export default async function handler(req: any, res: any) {
         limit,
         maxAgeHours,
         discardObsolete,
+        ignoreEditorialProtection,
         maxPerUserPerWindow,
         floodWindowMinutes,
         enforceAccessPolicy,
@@ -352,6 +357,7 @@ export default async function handler(req: any, res: any) {
           reason,
           ids,
           limit: Math.max(1, Math.min(2000, Number(body?.limit ?? urlObj.searchParams.get('limit') ?? 500))),
+          ignoreEditorialProtection,
         });
         const statsAfter = await getNotificationOutboxStats();
         const finishedAt = new Date().toISOString();
@@ -484,6 +490,7 @@ export default async function handler(req: any, res: any) {
       let accessBlockedSkipped = 0;
       let floodCappedSkipped = 0;
       let partialFailuresCount = 0;
+      let editorialProtectedCount = 0;
       let batchesExecuted = 0;
       let stoppedByTimeBudget = false;
       const errors: string[] = [];
@@ -500,6 +507,7 @@ export default async function handler(req: any, res: any) {
           dryRun: false,
           maxAgeHours,
           discardObsolete,
+          ignoreEditorialProtection,
           maxPerUserPerWindow,
           floodWindowMinutes,
           enforceAccessPolicy,
@@ -512,6 +520,7 @@ export default async function handler(req: any, res: any) {
         retried += batch.retried;
         deadLettered += batch.deadLettered;
         discarded += batch.discarded;
+        editorialProtectedCount += Number(batch.editorialProtectedCount || 0);
         notificationsCreated += batch.notificationsCreated;
         duplicatesSkipped += batch.duplicatesSkipped;
         preferencesSkipped += batch.preferencesSkipped;
@@ -546,6 +555,7 @@ export default async function handler(req: any, res: any) {
         retried,
         deadLettered,
         discarded,
+        editorialProtectedCount,
         notificationsCreated,
         duplicatesSkipped,
         preferencesSkipped,
@@ -562,6 +572,8 @@ export default async function handler(req: any, res: any) {
         meta: {
           maxAgeHours: maxAgeHours ?? 72,
           discardObsolete,
+          ignoreEditorialProtection,
+          editorialProtectedCount,
           enforceAccessPolicy,
           stoppedByTimeBudget,
         },
@@ -578,6 +590,7 @@ export default async function handler(req: any, res: any) {
         retried,
         deadLettered,
         discarded,
+        editorialProtectedCount,
         notificationsCreated,
         duplicatesSkipped,
         preferencesSkipped,

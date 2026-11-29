@@ -73,6 +73,7 @@ import { InstagramCarouselStudio } from './InstagramCarouselStudio';
 import { ApiHealthDashboard } from './ApiHealthDashboard';
 import { ApiHealthModal } from './ApiHealthModal';
 import { AdminBriefingCustomizer } from './AdminBriefingCustomizer';
+import { AdminBriefingOpsPanel } from './AdminBriefingOpsPanel';
 import { ResendTelemetryCard } from './ResendTelemetryCard';
 import { ticketService, SupportTicket } from '../services/ticketService';
 import { resendService } from '../services/resendService';
@@ -537,11 +538,11 @@ export const AdminMobileView: React.FC<AdminMobileViewProps> = ({
               <Instagram className="w-3.5 h-3.5" />
             </button>
 
-            {/* Atalho: Briefings & Resend */}
+            {/* Atalho: Briefings & Notificações (Outbox + Resend) */}
             <button
               onClick={() => setCurrentScreen('briefings')}
               className="min-h-[36px] min-w-[36px] rounded-full bg-[#07111D] border border-[#183047] hover:border-[#41C8F4]/40 text-[#41C8F4] hover:text-white flex items-center justify-center transition cursor-pointer"
-              title="E-mails & Briefings Resend"
+              title="Briefings & Notificações (Outbox)"
             >
               <Mail className="w-3.5 h-3.5" />
             </button>
@@ -597,7 +598,7 @@ export const AdminMobileView: React.FC<AdminMobileViewProps> = ({
                     className="w-full text-left px-3 py-2 rounded-xl hover:bg-[#183047]/40 text-[#F4F7FB] flex items-center gap-2"
                   >
                     <Mail className="w-3.5 h-3.5 text-[#41C8F4]" />
-                    <span>E-mails & Briefings</span>
+                    <span>Briefings & Notificações</span>
                   </button>
 
                   <button
@@ -1030,7 +1031,7 @@ export const AdminMobileView: React.FC<AdminMobileViewProps> = ({
                 <ChevronRight className="w-4 h-4 text-[#94A7BC] group-hover:text-white transition" />
               </button>
 
-              {/* Ação: E-mails & Briefings Resend */}
+              {/* Ação: Briefings & Notificações (Outbox + Resend) */}
               <button
                 onClick={() => setCurrentScreen('briefings')}
                 className="w-full p-3.5 rounded-2xl bg-[#07111D] border border-[#183047] hover:border-[#41C8F4] transition flex items-center justify-between text-left cursor-pointer group active:scale-[0.99]"
@@ -1041,10 +1042,10 @@ export const AdminMobileView: React.FC<AdminMobileViewProps> = ({
                   </div>
                   <div>
                     <div className="text-xs font-bold text-[#F4F7FB] group-hover:text-[#41C8F4] transition">
-                      E-mails & Briefings Resend
+                      Briefings & Notificações
                     </div>
                     <div className="text-[11px] text-[#94A7BC]">
-                      Disparar Morning Briefing (07h), Evening (20h) e testes de envio
+                      Central da Notification Outbox, Morning/Evening Briefing e Resend
                     </div>
                   </div>
                 </div>
@@ -2255,7 +2256,7 @@ export const AdminMobileView: React.FC<AdminMobileViewProps> = ({
       )}
 
       {/* ============================================================== */}
-      {/* TELA: E-MAILS & BRIEFINGS RESEND                               */}
+      {/* TELA: BRIEFINGS & NOTIFICAÇÕES (OUTBOX + RESEND)               */}
       {/* ============================================================== */}
       {currentScreen === 'briefings' && (
         <main className="p-4 space-y-5 max-w-lg mx-auto animate-fade-in pb-16">
@@ -2270,9 +2271,9 @@ export const AdminMobileView: React.FC<AdminMobileViewProps> = ({
               <div>
                 <h1 className="text-base font-bold text-[#F4F7FB] flex items-center gap-2">
                   <Mail className="w-4 h-4 text-[#41C8F4]" />
-                  <span>E-mails & Briefings Resend</span>
+                  <span>Briefings & Notificações</span>
                 </h1>
-                <p className="text-[10px] text-[#94A7BC]">Disparos matinais, noturnos e testes com Resend API</p>
+                <p className="text-[10px] text-[#94A7BC]">Central da Notification Outbox, Morning/Evening e Resend</p>
               </div>
             </div>
 
@@ -2284,6 +2285,8 @@ export const AdminMobileView: React.FC<AdminMobileViewProps> = ({
               <span>Webhooks</span>
             </button>
           </div>
+
+          <AdminBriefingOpsPanel />
 
           {/* Cards de Disparo Rápido: Morning e Evening */}
           <div className="space-y-3">
@@ -2729,10 +2732,10 @@ export const AdminMobileView: React.FC<AdminMobileViewProps> = ({
                 >
                   <div className="flex items-center gap-2.5">
                     <Mail className="w-4 h-4 text-[#41C8F4]" />
-                    <span>E-mails & Briefings</span>
+                    <span>Briefings & Notificações</span>
                   </div>
                   <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-400">
-                    Resend
+                    Outbox
                   </span>
                 </button>
 

@@ -25,6 +25,7 @@ import {
   setNotificationEngineTestDeps,
 } from '../api/_lib/notificationEngine.js';
 import {
+  discardObsoleteOutboxItems,
   enqueueNotificationOutbox,
   getNotificationOutboxStats,
   getOutboxOpsSnapshot,
@@ -33,6 +34,7 @@ import {
   recordOutboxJobRun,
   setNotificationOutboxTestDeps,
 } from '../api/_lib/notificationOutbox.js';
+import { formatOutboxErrorMessage } from '../src/services/adminService.js';
 import processOutboxHandler, {
   setProcessOutboxTestDeps,
 } from '../api/_lib/handlers/notifications/processOutbox.js';
@@ -1361,6 +1363,270 @@ async function main() {
         runRecordedFailed === false,
       'Erro real em complete_notification_outbox_item não é engolido, aciona fail fallback e recordOutboxJobRun sinaliza false',
       JSON.stringify({ rpcErrBatch, failCalls, runRecordedFailed })
+    );
+
+    // -------------------------------------------------------------------------
+    // 15. Proteção por Relevância Editorial + Resiliência a Timeout & Time Budget
+    // -------------------------------------------------------------------------
+    console.log('\n📋 15. Proteção Editorial (Sem Descarte Cego) + Resiliência a Timeout & Time Budget');
+
+    const dbEditorial = await setupIsolatedDatabase();
+    try {
+      const sbEd = createPgSupabaseAdapter(dbEditorial);
+      await dbEditorial.query(`INSERT INTO auth.users (id, email) VALUES ($1, 'ed@fatosbr.local')`, [USER_ACTIVE]);
+      await dbEditorial.query(
+        `INSERT INTO public.profiles (id, user_id, name, status, is_active) VALUES ($1, $1, 'Editorial', 'ACTIVE', true)`,
+        [USER_ACTIVE]
+      );
+      await dbEditorial.query(`INSERT INTO public.user_preferences (id, email_breaking_alerts) VALUES ($1, true)`, [USER_ACTIVE]);
+      await dbEditorial.query(`INSERT INTO public.user_entity_follows (user_id, entity_id) VALUES ($1, 'ent-ed')`, [USER_ACTIVE]);
+      await dbEditorial.query(
+        `INSERT INTO public.subscriptions (user_id, plan, status, current_period_end) VALUES ($1, 'PRO', 'ACTIVE', $2)`,
+        [USER_ACTIVE, futureIso]
+      );
+      await dbEditorial.query(
+        `INSERT INTO public.user_settings (user_id, is_suspended, account_controls, notification_settings) VALUES ($1, false, '{}'::jsonb, '{"urgentEvents":true,"entityUpdates":true}'::jsonb)`,
+        [USER_ACTIVE]
+      );
+
+      const age80h = new Date(Date.now() - 80 * 3600_000).toISOString();
+      const age36h = new Date(Date.now() - 36 * 3600_000).toISOString();
+
+      // A) >72h crítico (rel 96 + STATUS_CONFIRMED) -> protegido (não descartado por maxAgeHours=72)
+      await dbEditorial.query(
+        `INSERT INTO internal.notification_outbox
+          (dedup_key, event_id, event_type, payload, status, created_at, updated_at, next_retry_at)
+         VALUES ('event:ed-critical-80h', 'ed-critical-80h', 'NEWS_HIGH_RELEVANCE', $1::jsonb, 'PENDING', $2::timestamptz, $2::timestamptz, $2::timestamptz)`,
+        [
+          JSON.stringify({
+            eventId: 'ed-critical-80h',
+            title: 'Decisão Crítica Confirmada (80h)',
+            relevanceScore: 96,
+            significantChangeReason: 'STATUS_CONFIRMED',
+            entityIds: ['ent-ed'],
+          }),
+          age80h,
+        ]
+      );
+
+      // B) >72h comum (rel 88, sem exceção crítica) -> descartado por maxAgeHours=72
+      await dbEditorial.query(
+        `INSERT INTO internal.notification_outbox
+          (dedup_key, event_id, event_type, payload, status, created_at, updated_at, next_retry_at)
+         VALUES ('event:ed-stale-80h', 'ed-stale-80h', 'NEWS_HIGH_RELEVANCE', $1::jsonb, 'PENDING', $2::timestamptz, $2::timestamptz, $2::timestamptz)`,
+        [
+          JSON.stringify({
+            eventId: 'ed-stale-80h',
+            title: 'Notícia Antiga Sem Exceção (80h)',
+            relevanceScore: 88,
+            entityIds: ['ent-ed'],
+          }),
+          age80h,
+        ]
+      );
+
+      // C) 36h alta relevância (rel 90) -> protegido mesmo quando simulação usa maxAgeHours=24
+      await dbEditorial.query(
+        `INSERT INTO internal.notification_outbox
+          (dedup_key, event_id, event_type, payload, status, created_at, updated_at, next_retry_at)
+         VALUES ('event:ed-recent-36h', 'ed-recent-36h', 'NEWS_HIGH_RELEVANCE', $1::jsonb, 'PENDING', $2::timestamptz, $2::timestamptz, $2::timestamptz)`,
+        [
+          JSON.stringify({
+            eventId: 'ed-recent-36h',
+            title: 'Atualização Relevante (36h)',
+            relevanceScore: 90,
+            entityIds: ['ent-ed'],
+          }),
+          age36h,
+        ]
+      );
+
+      setNotificationEngineTestDeps({
+        isPostgresConfigured: () => true,
+        executeSql: (sql, params) => dbEditorial.query(sql, params),
+        getServerSupabase: () => sbEd as any,
+      });
+      setNotificationOutboxTestDeps({
+        isPostgresConfigured: () => true,
+        executeSql: (sql, params) => dbEditorial.query(sql, params),
+        getServerSupabase: () => sbEd as any,
+        dispatchFn: notificationEngine.dispatchSegmentedNotificationsForEvent.bind(notificationEngine),
+      });
+
+      const preview24 = await previewNotificationOutboxBatch({ limit: 10, maxAgeHours: 24 });
+      const previewCritical = preview24.previewItems?.find((i) => i.eventId === 'ed-critical-80h');
+      const previewRecent36 = preview24.previewItems?.find((i) => i.eventId === 'ed-recent-36h');
+      const previewStale80 = preview24.previewItems?.find((i) => i.eventId === 'ed-stale-80h');
+
+      const discard72Apply = await discardObsoleteOutboxItems({ maxAgeHours: 72, dryRun: false, limit: 50 });
+      const edRowsAfterDiscard = await dbEditorial.query<{ event_id: string; status: string }>(
+        `SELECT event_id, status FROM internal.notification_outbox ORDER BY event_id`
+      );
+      const statusMap = new Map(edRowsAfterDiscard.rows.map((r) => [r.event_id, r.status]));
+
+      // Override explícito: ignoreEditorialProtection=true descarta o item de 80h restante
+      const discard72Override = await discardObsoleteOutboxItems({
+        maxAgeHours: 72,
+        dryRun: false,
+        limit: 50,
+        ignoreEditorialProtection: true,
+      });
+
+      // Resiliência a timeout no dispatch + respeito a timeBudgetMs via handler
+      await dbEditorial.query(`UPDATE internal.notification_outbox SET status = 'DISCARDED' WHERE event_id = 'ed-recent-36h'`);
+      await enqueueNotificationOutbox(
+        { eventId: 'ed-timeout-1', title: 'Teste Timeout Dispatch 1', relevanceScore: 92, entityIds: ['ent-ed'] },
+        { queryFn: (sql, params) => dbEditorial.query(sql, params) }
+      );
+      await enqueueNotificationOutbox(
+        { eventId: 'ed-timeout-2', title: 'Teste Timeout Dispatch 2', relevanceScore: 92, entityIds: ['ent-ed'] },
+        { queryFn: (sql, params) => dbEditorial.query(sql, params) }
+      );
+      await enqueueNotificationOutbox(
+        { eventId: 'ed-timeout-3', title: 'Teste Time Budget Remaining', relevanceScore: 92, entityIds: ['ent-ed'] },
+        { queryFn: (sql, params) => dbEditorial.query(sql, params) }
+      );
+
+      setDistributedLockTestDeps({
+        isPostgresConfigured: () => true,
+        executeSql: (sql, params) => dbEditorial.query(sql, params),
+        getServerSupabase: () => sbEd as any,
+      });
+
+      let dispatchCalls = 0;
+      setNotificationOutboxTestDeps({
+        isPostgresConfigured: () => true,
+        executeSql: (sql, params) => dbEditorial.query(sql, params),
+        getServerSupabase: () => sbEd as any,
+        dispatchFn: async (input, opts) => {
+          dispatchCalls++;
+          if (input.eventId === 'ed-timeout-1') {
+            throw new Error('ETIMEDOUT_SIMULATED_DISPATCH');
+          }
+          if (input.eventId === 'ed-timeout-2') {
+            await new Promise((r) => setTimeout(r, 2050));
+          }
+          return notificationEngine.dispatchSegmentedNotificationsForEvent(input, opts);
+        },
+      });
+
+      // 1) Primeiro batch falha por timeout -> vai para FAILED com backoff e 0 notificações
+      const timeoutRes = createMockRes();
+      await processOutboxHandler(
+        {
+          method: 'POST',
+          url: '/api/notifications/process-outbox',
+          headers: { authorization: 'Bearer cron_v251_test_secret' },
+          body: { limit: 1, maxBatches: 1, maxAgeHours: 72 },
+        },
+        timeoutRes
+      );
+
+      // 2) Segundo ciclo com timeBudgetMs=2000 e dispatch demorando 2050ms -> encerra após 1 lote deixando ed-timeout-3 PENDING
+      const budgetRes = createMockRes();
+      await processOutboxHandler(
+        {
+          method: 'POST',
+          url: '/api/notifications/process-outbox',
+          headers: { authorization: 'Bearer cron_v251_test_secret' },
+          body: { limit: 1, maxBatches: 3, timeBudgetMs: 2000, maxAgeHours: 72 },
+        },
+        budgetRes
+      );
+      const budgetJson = budgetRes.json();
+
+      const timeoutRow = await dbEditorial.query<any>(
+        `SELECT status, attempts, last_error FROM internal.notification_outbox WHERE event_id = 'ed-timeout-1'`
+      );
+      const thirdRow = await dbEditorial.query<any>(
+        `SELECT status FROM internal.notification_outbox WHERE event_id = 'ed-timeout-3'`
+      );
+      const edNotifs = await dbEditorial.query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM public.notifications WHERE event_id = 'ed-timeout-1'`
+      );
+
+      assert(
+        previewCritical?.editorialProtected === true &&
+          previewCritical?.predictedOutcome === 'PROCESS' &&
+          previewRecent36?.editorialProtected === true &&
+          previewRecent36?.predictedOutcome === 'PROCESS' &&
+          previewStale80?.predictedOutcome === 'DISCARD_OBSOLETE' &&
+          discard72Apply.preservedByEditorialCount === 1 &&
+          discard72Apply.discardedCount === 1 &&
+          statusMap.get('ed-critical-80h') === 'PENDING' &&
+          statusMap.get('ed-recent-36h') === 'PENDING' &&
+          statusMap.get('ed-stale-80h') === 'DISCARDED' &&
+          discard72Override.discardedCount === 1 &&
+          timeoutRes.statusCode === 200 &&
+          timeoutRow.rows[0]?.status === 'FAILED' &&
+          String(timeoutRow.rows[0]?.last_error || '').includes('ETIMEDOUT_SIMULATED_DISPATCH') &&
+          edNotifs.rows[0].cnt === 0 &&
+          budgetRes.statusCode === 200 &&
+          budgetJson?.batchesExecuted === 1 &&
+          budgetJson?.stoppedByTimeBudget === true &&
+          thirdRow.rows[0]?.status === 'PENDING' &&
+          dispatchCalls >= 2,
+        'Proteção editorial preserva alertas críticos/relevantes, timeout vai para FAILED sem duplicar e timeBudgetMs limita batches',
+        JSON.stringify({
+          previewCritical,
+          previewRecent36,
+          previewStale80,
+          discard72Apply,
+          statusMap: Object.fromEntries(statusMap),
+          discard72Override,
+          timeoutJson: timeoutRes.json(),
+          timeoutRow: timeoutRow.rows[0],
+          budgetJson,
+          thirdRow: thirdRow.rows[0],
+        })
+      );
+    } finally {
+      await dbEditorial.close();
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. Contrato do Admin Center, Mobile View & Mensagens de Erro Humanizadas
+    // -------------------------------------------------------------------------
+    console.log('\n📋 16. Contrato UI Admin Center (6 Controles, Telemetria, Mobile & Erros Legíveis)');
+
+    const adminOpsSrc = fs.readFileSync(path.resolve('src/components/AdminBriefingOpsPanel.tsx'), 'utf8');
+    const adminPanelSrc = fs.readFileSync(path.resolve('src/components/AdminPanel.tsx'), 'utf8');
+    const adminMobileSrc = fs.readFileSync(path.resolve('src/components/AdminMobileView.tsx'), 'utf8');
+
+    const requiredButtons = [
+      'Pré-visualizar',
+      'Simular descarte',
+      'Processar lote',
+      'Reprocessar falhas',
+      'Descartar obsoletos',
+      'Atualizar estatísticas',
+    ];
+    const missingButtons = requiredButtons.filter((b) => !adminOpsSrc.includes(b));
+
+    const errLocked = formatOutboxErrorMessage('OUTBOX_WORKER_ALREADY_RUNNING');
+    const errRate = formatOutboxErrorMessage('RATE_LIMIT_EXCEEDED');
+    const errEditorial = formatOutboxErrorMessage('PRESERVED_BY_EDITORIAL_RELEVANCE');
+
+    assert(
+      adminOpsSrc.includes('Notification Outbox — Central de Notificações') &&
+        missingButtons.length === 0 &&
+        adminOpsSrc.includes('Deduplicação & Idempotência') &&
+        adminOpsSrc.includes('Filtragem por Preferências, Acesso & Anti-Flood') &&
+        adminOpsSrc.includes('PROTEGIDO (RELEVÂNCIA)') &&
+        adminOpsSrc.includes('internal.outbox_job_runs') &&
+        adminPanelSrc.includes('Briefings & Notificações') &&
+        adminMobileSrc.includes('<AdminBriefingOpsPanel') &&
+        adminMobileSrc.includes('Briefings & Notificações') &&
+        errLocked.includes('já existe outra execução'.replace('j', 'J')) &&
+        errRate.includes('Limite temporário') &&
+        errEditorial.includes('regras editoriais'),
+      'Admin Center expõe título, 6 controles separados, blocos de deduplicação/preferências, proteção editorial, mobile integrado e erros traduzidos',
+      JSON.stringify({
+        missingButtons,
+        hasTitle: adminOpsSrc.includes('Notification Outbox — Central de Notificações'),
+        hasMobileMount: adminMobileSrc.includes('<AdminBriefingOpsPanel'),
+        errLocked,
+      })
     );
   } finally {
     setTestRateLimiterStore(null);
