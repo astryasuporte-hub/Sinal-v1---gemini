@@ -950,6 +950,8 @@ export const adminService = {
     includeDeadLetter?: boolean;
     includeFailed?: boolean;
     resetAttempts?: boolean;
+    ignoreEditorialProtection?: boolean;
+    confirmIgnoreEditorialProtection?: boolean;
     reason?: string;
   }): Promise<{
     success: boolean;
@@ -1128,7 +1130,16 @@ export function formatOutboxErrorMessage(rawError?: string | null): string {
   if (upper.includes('STALE_ALERT_AGE_EXCEEDED')) {
     return `Alerta excedeu a janela de frescor configurada sem critério editorial de exceção (${raw}).`;
   }
-  if (upper.includes('PRESERVED_BY_EDITORIAL_RELEVANCE')) {
+  if (upper.includes('OUTBOX_EDITORIAL_VALIDATION_READ_FAILED')) {
+    return 'Não foi possível validar os metadados editoriais no banco. O descarte foi bloqueado por segurança (fail-closed).';
+  }
+  if (upper.includes('EDITORIAL_PROTECTION_CONFIRMATION_REQUIRED')) {
+    return 'Desativar a proteção editorial exige confirmação administrativa explícita.';
+  }
+  if (upper.includes('METHOD_NOT_ALLOWED')) {
+    return 'Método HTTP não permitido para esta operação administrativa.';
+  }
+  if (upper.includes('PRESERVED_BY_EDITORIAL_RELEVANCE') || upper.includes('PRESERVED_BY_EDITORIAL_METADATA_UNAVAILABLE')) {
     return 'Preservado pelas regras editoriais de alta relevância (não descartado apenas pela idade).';
   }
   if (upper.includes('OUTBOX_STORE_UNAVAILABLE')) {

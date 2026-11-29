@@ -325,6 +325,13 @@ export function validateOutboxItemPayloadAndFreshness(
 
   const maxAgeHours = options?.maxAgeHours ?? 72;
   if (maxAgeHours > 0 && Number.isFinite(refMs) && ageHours > maxAgeHours) {
+    // Fail-closed: sem relevanceScore nem sinal editorial explícito, nunca descartar cegamente apenas por idade
+    const missingEditorialMetadata =
+      relevanceScore === undefined &&
+      !significantChangeReason &&
+      item.event_type !== 'EVENT_UPDATED' &&
+      !Boolean((parsed as any).editorialProtected);
+
     const isHighRelevanceRecent =
       ageHours <= 72 &&
       ((relevanceScore !== undefined && relevanceScore >= 85) ||
@@ -338,7 +345,10 @@ export function validateOutboxItemPayloadAndFreshness(
         significantChangeReason === 'RELEVANCE_SURGE' ||
         Boolean((parsed as any).editorialProtected));
 
-    if (!options?.ignoreEditorialProtection && (isHighRelevanceRecent || isEditorialCritical)) {
+    if (
+      !options?.ignoreEditorialProtection &&
+      (missingEditorialMetadata || isHighRelevanceRecent || isEditorialCritical)
+    ) {
       return {
         valid: true,
         obsolete: false,
@@ -347,7 +357,9 @@ export function validateOutboxItemPayloadAndFreshness(
         ageBucket,
         relevanceScore,
         significantChangeReason,
-        reason: `PRESERVED_BY_EDITORIAL_RELEVANCE (${ageHours}h, rel=${relevanceScore ?? 'n/a'})`,
+        reason: missingEditorialMetadata
+          ? `PRESERVED_BY_EDITORIAL_METADATA_UNAVAILABLE (${ageHours}h)`
+          : `PRESERVED_BY_EDITORIAL_RELEVANCE (${ageHours}h, rel=${relevanceScore ?? 'n/a'})`,
         payload: normalizedPayload,
       };
     }
@@ -739,33 +751,72 @@ async function discardOutboxItemCompat(
 
 async function hydrateOutboxPayloadsFromSupabase(
   supabase: any,
-  candidates: NotificationOutboxItem[]
+  candidates: NotificationOutboxItem[],
+  options?: { strict?: boolean }
 ): Promise<void> {
-  const missingPayloadEventIds = Array.from(
-    new Set(candidates.filter((c) => !c.payload && c.event_id).map((c) => c.event_id))
+  const strict = options?.strict !== false;
+  const targetEventIds = Array.from(
+    new Set(
+      candidates
+        .filter((c) => {
+          if (!c.event_id) return false;
+          if (!c.payload) return true;
+          if (typeof c.payload === 'object' && !Array.isArray(c.payload)) {
+            const p: any = c.payload;
+            return Boolean(String(p.title || '').trim()) && p.relevanceScore === undefined;
+          }
+          return false;
+        })
+        .map((c) => c.event_id)
+    )
   );
-  if (missingPayloadEventIds.length === 0 || typeof supabase?.from !== 'function') return;
+  if (targetEventIds.length === 0) return;
+
+  if (typeof supabase?.from !== 'function') {
+    if (strict) {
+      throw new Error('OUTBOX_EDITORIAL_VALIDATION_READ_FAILED: supabase client unavailable for events lookup');
+    }
+    return;
+  }
 
   const eventsById = new Map<string, any>();
   const entitiesByEvent = new Map<string, string[]>();
   const topicsByEvent = new Map<string, string[]>();
   const sourcesByEvent = new Map<string, string[]>();
 
+  let evQueryRes: any;
   try {
-    const { data: evRows } = await supabase
+    evQueryRes = await supabase
       .from('events')
       .select('id, title, summary, relevance_score, status, revision, published_at, created_at')
-      .in('id', missingPayloadEventIds);
-    for (const ev of evRows || []) {
-      if (ev?.id) eventsById.set(String(ev.id), ev);
+      .in('id', targetEventIds);
+  } catch (err: any) {
+    if (strict) {
+      throw new Error(
+        `OUTBOX_EDITORIAL_VALIDATION_READ_FAILED: ${err?.message || 'failed reading public.events'}`
+      );
     }
-  } catch {}
+    return;
+  }
+
+  if (evQueryRes?.error) {
+    if (strict) {
+      throw new Error(
+        `OUTBOX_EDITORIAL_VALIDATION_READ_FAILED: ${evQueryRes.error.message || evQueryRes.error.code || 'events query error'}`
+      );
+    }
+    return;
+  }
+
+  for (const ev of evQueryRes?.data || []) {
+    if (ev?.id) eventsById.set(String(ev.id), ev);
+  }
 
   try {
     const { data: entRows } = await supabase
       .from('event_entities')
       .select('event_id, entity_id')
-      .in('event_id', missingPayloadEventIds);
+      .in('event_id', targetEventIds);
     for (const r of entRows || []) {
       if (r?.event_id && r?.entity_id) {
         const list = entitiesByEvent.get(String(r.event_id)) || [];
@@ -779,7 +830,7 @@ async function hydrateOutboxPayloadsFromSupabase(
     const { data: topRows } = await supabase
       .from('event_topics')
       .select('event_id, topic_id')
-      .in('event_id', missingPayloadEventIds);
+      .in('event_id', targetEventIds);
     for (const r of topRows || []) {
       if (r?.event_id && r?.topic_id) {
         const list = topicsByEvent.get(String(r.event_id)) || [];
@@ -793,7 +844,7 @@ async function hydrateOutboxPayloadsFromSupabase(
     const { data: eaRows } = await supabase
       .from('event_articles')
       .select('event_id, article_id')
-      .in('event_id', missingPayloadEventIds);
+      .in('event_id', targetEventIds);
     const articleIds = Array.from(
       new Set((eaRows || []).map((r: any) => r?.article_id).filter(Boolean).map(String))
     );
@@ -818,9 +869,10 @@ async function hydrateOutboxPayloadsFromSupabase(
   } catch {}
 
   for (const c of candidates) {
-    if (c.payload) continue;
     const ev = eventsById.get(c.event_id);
-    if (ev) {
+    if (!ev) continue;
+
+    if (!c.payload) {
       c.payload = {
         eventId: String(ev.id),
         title: String(ev.title || ''),
@@ -836,6 +888,14 @@ async function hydrateOutboxPayloadsFromSupabase(
         eventRevision: Math.max(1, Number(ev.revision || 1)),
         publishedAt: ev.published_at || ev.created_at || c.created_at,
       };
+    } else if (typeof c.payload === 'object' && !Array.isArray(c.payload)) {
+      const existing = c.payload as SegmentedEventDispatchInput;
+      if (existing.relevanceScore === undefined && ev.relevance_score !== undefined && ev.relevance_score !== null) {
+        existing.relevanceScore = Number(ev.relevance_score);
+      }
+      if (!existing.publishedAt && (ev.published_at || ev.created_at)) {
+        existing.publishedAt = String(ev.published_at || ev.created_at);
+      }
     }
   }
 }
@@ -1357,142 +1417,256 @@ export async function discardObsoleteOutboxItems(options?: {
   const ignoreEditorialProtection = Boolean(options?.ignoreEditorialProtection);
   const deps = getDeps();
 
-  let targetIds: string[] | null = explicitIds;
-  let preservedByEditorialCount = 0;
-
-  if (!explicitIds && !ignoreEditorialProtection) {
-    const cutoffIso = new Date(Date.now() - maxAgeHours * 3600_000).toISOString();
-    let candidateItems: NotificationOutboxItem[] = [];
-
-    if (deps.isPostgresConfigured()) {
-      const candRes = await deps.executeSql(
-        `SELECT id, dedup_key, event_id, event_type, payload, status, attempts, max_attempts, next_retry_at, created_at
-           FROM internal.notification_outbox
-          WHERE status IN ('PENDING', 'FAILED')
-            AND created_at <= $1::timestamptz
-          ORDER BY created_at ASC
-          LIMIT $2`,
-        [cutoffIso, limit]
-      );
-      candidateItems = (candRes?.rows || []) as NotificationOutboxItem[];
-    } else {
-      const supabase = deps.getServerSupabase() as any;
-      if (!supabase) {
-        throw new Error('OUTBOX_STORE_UNAVAILABLE');
+  const filterProtectedCandidatesFailClosed = (candidates: NotificationOutboxItem[]) => {
+    const eligibleIds: string[] = [];
+    let preserved = 0;
+    for (const cand of candidates) {
+      const val = validateOutboxItemPayloadAndFreshness(cand, {
+        maxAgeHours,
+        ignoreEditorialProtection: false,
+      });
+      if (!val.valid) {
+        // Fail-closed: payload inválido fica para DEAD_LETTER/revisão, nunca descarte silencioso
+        preserved++;
+        continue;
       }
-      let loadedSchema = false;
-      if (typeof supabase.schema === 'function') {
-        try {
-          const sRes = await supabase
-            .schema('internal')
-            .from('notification_outbox')
-            .select('id, dedup_key, event_id, event_type, payload, status, attempts, max_attempts, next_retry_at, created_at')
-            .in('status', ['PENDING', 'FAILED'])
-            .order('created_at', { ascending: true })
-            .limit(limit);
-          if (!sRes?.error && Array.isArray(sRes?.data)) {
-            candidateItems = sRes.data.filter(
-              (r: any) => !r.created_at || Date.parse(String(r.created_at)) <= Date.parse(cutoffIso)
-            );
-            loadedSchema = true;
-          }
-        } catch {}
-      }
-
-      if (!loadedSchema && typeof supabase.rpc === 'function') {
-        const opsRes = await supabase.rpc('get_outbox_ops_metrics', {
-          p_recent_runs_limit: 5,
-          p_sample_limit: Math.max(limit, 100),
-        });
-        if (!opsRes?.error && Array.isArray(opsRes?.data?.attentionItems)) {
-          candidateItems = (opsRes.data.attentionItems as any[])
-            .map((it): NotificationOutboxItem => {
-              const eventId = String(it.event_id ?? it.eventId ?? '');
-              const createdAt = it.created_at ?? it.createdAt ?? undefined;
-              return {
-                id: String(it.id),
-                dedup_key: String(it.dedup_key || `event:${eventId}`),
-                event_id: eventId,
-                event_type: String(it.event_type ?? it.eventType ?? 'NEWS_HIGH_RELEVANCE'),
-                payload: it.payload,
-                status: String(it.status || 'PENDING').toUpperCase() as OutboxStatus,
-                attempts: Number(it.attempts ?? 0),
-                max_attempts: Number(it.max_attempts ?? it.maxAttempts ?? 5),
-                next_retry_at: String(it.next_retry_at ?? it.nextRetryAt ?? new Date(0).toISOString()),
-                created_at: createdAt ? String(createdAt) : undefined,
-              };
-            })
-            .filter(
-              (it) =>
-                (it.status === 'PENDING' || it.status === 'FAILED') &&
-                it.created_at &&
-                Date.parse(it.created_at) <= Date.parse(cutoffIso)
-            )
-            .slice(0, limit);
-          await hydrateOutboxPayloadsFromSupabase(supabase, candidateItems);
-        }
+      if (val.editorialProtected) {
+        preserved++;
+      } else if (val.obsolete) {
+        eligibleIds.push(cand.id);
       }
     }
-
-    if (candidateItems.length > 0) {
-      const eligibleIds: string[] = [];
-      for (const cand of candidateItems) {
-        const val = validateOutboxItemPayloadAndFreshness(cand, {
-          maxAgeHours,
-          ignoreEditorialProtection: false,
-        });
-        if (val.editorialProtected) {
-          preservedByEditorialCount++;
-        } else if (val.obsolete) {
-          eligibleIds.push(cand.id);
-        }
-      }
-
-      if (eligibleIds.length === 0) {
-        return {
-          dryRun,
-          maxAgeHours,
-          matchedCount: 0,
-          discardedCount: 0,
-          preservedByEditorialCount,
-          sampleIds: [],
-        };
-      }
-      targetIds = eligibleIds;
-    }
-  }
+    return { eligibleIds, preserved };
+  };
 
   if (deps.isPostgresConfigured()) {
-    const res = await deps.executeSql(
-      `SELECT public.discard_obsolete_notification_outbox($1, $2, $3, $4::uuid[], $5) AS result`,
-      [maxAgeHours, dryRun, reason, targetIds, limit]
-    );
-    const data = res?.rows?.[0]?.result || {};
-    return {
-      dryRun: Boolean(data.dry_run ?? dryRun),
-      maxAgeHours: Number(data.max_age_hours ?? maxAgeHours),
-      matchedCount: Number(data.matched_count ?? 0),
-      discardedCount: Number(data.discarded_count ?? 0),
-      preservedByEditorialCount,
-      sampleIds: Array.isArray(data.sample_ids) ? data.sample_ids.map(String) : [],
-    };
+    try {
+      const res = await deps.executeSql(
+        `SELECT public.discard_obsolete_notification_outbox($1, $2, $3, $4::uuid[], $5, $6) AS result`,
+        [maxAgeHours, dryRun, reason, explicitIds, limit, ignoreEditorialProtection]
+      );
+      const data = res?.rows?.[0]?.result || {};
+      return {
+        dryRun: Boolean(data.dry_run ?? dryRun),
+        maxAgeHours: Number(data.max_age_hours ?? maxAgeHours),
+        matchedCount: Number(data.matched_count ?? 0),
+        discardedCount: Number(data.discarded_count ?? 0),
+        preservedByEditorialCount: Number(data.preserved_by_editorial_count ?? 0),
+        sampleIds: Array.isArray(data.sample_ids) ? data.sample_ids.map(String) : [],
+      };
+    } catch (err: any) {
+      if (!isMissingFunctionOrColumnError(err)) throw err;
+
+      // Fallback pré-migração 20261129000001: valida fail-closed em TypeScript antes da assinatura legada de 5 args
+      let targetIds: string[] | null = explicitIds;
+      let preservedByEditorialCount = 0;
+
+      if (!ignoreEditorialProtection) {
+        const cutoffIso = new Date(Date.now() - maxAgeHours * 3600_000).toISOString();
+        const candRes = explicitIds
+          ? await deps.executeSql(
+              `SELECT id, dedup_key, event_id, event_type, payload, status, attempts, max_attempts, next_retry_at, created_at
+                 FROM internal.notification_outbox
+                WHERE status IN ('PENDING', 'FAILED')
+                  AND id = ANY($1::uuid[])
+                ORDER BY created_at ASC`,
+              [explicitIds]
+            )
+          : await deps.executeSql(
+              `SELECT id, dedup_key, event_id, event_type, payload, status, attempts, max_attempts, next_retry_at, created_at
+                 FROM internal.notification_outbox
+                WHERE status IN ('PENDING', 'FAILED')
+                  AND created_at <= $1::timestamptz
+                ORDER BY created_at ASC`,
+              [cutoffIso]
+            );
+        const candidates = (candRes?.rows || []) as NotificationOutboxItem[];
+        const filtered = filterProtectedCandidatesFailClosed(candidates);
+        preservedByEditorialCount = filtered.preserved;
+        if (filtered.eligibleIds.length === 0) {
+          return {
+            dryRun,
+            maxAgeHours,
+            matchedCount: 0,
+            discardedCount: 0,
+            preservedByEditorialCount,
+            sampleIds: [],
+          };
+        }
+        targetIds = filtered.eligibleIds.slice(0, limit);
+      }
+
+      const legacyRes = await deps.executeSql(
+        `SELECT public.discard_obsolete_notification_outbox($1, $2, $3, $4::uuid[], $5) AS result`,
+        [maxAgeHours, dryRun, reason, targetIds, limit]
+      );
+      const data = legacyRes?.rows?.[0]?.result || {};
+      return {
+        dryRun: Boolean(data.dry_run ?? dryRun),
+        maxAgeHours: Number(data.max_age_hours ?? maxAgeHours),
+        matchedCount: Number(data.matched_count ?? 0),
+        discardedCount: Number(data.discarded_count ?? 0),
+        preservedByEditorialCount,
+        sampleIds: Array.isArray(data.sample_ids) ? data.sample_ids.map(String) : [],
+      };
+    }
   }
 
   const supabase = deps.getServerSupabase() as any;
   if (!supabase || typeof supabase.rpc !== 'function') {
     throw new Error('OUTBOX_STORE_UNAVAILABLE');
   }
+
+  // Caminho principal: RPC V2.5.1+ com proteção editorial nativa em PostgreSQL
   const rpcRes = await supabase.rpc('discard_obsolete_notification_outbox', {
+    p_max_age_hours: maxAgeHours,
+    p_dry_run: dryRun,
+    p_reason: reason,
+    p_ids: explicitIds,
+    p_limit: limit,
+    p_ignore_editorial_protection: ignoreEditorialProtection,
+  });
+
+  if (!rpcRes?.error) {
+    const data = rpcRes?.data || {};
+    return {
+      dryRun: Boolean(data.dry_run ?? dryRun),
+      maxAgeHours: Number(data.max_age_hours ?? maxAgeHours),
+      matchedCount: Number(data.matched_count ?? 0),
+      discardedCount: Number(data.discarded_count ?? 0),
+      preservedByEditorialCount: Number(data.preserved_by_editorial_count ?? 0),
+      sampleIds: Array.isArray(data.sample_ids) ? data.sample_ids.map(String) : [],
+    };
+  }
+
+  if (!isMissingFunctionOrColumnError(rpcRes.error)) {
+    throw new Error(rpcRes.error.message || 'Falha ao descartar alertas obsoletos na outbox');
+  }
+
+  // Fallback pré-migração 20261129000001 em modo REST: NUNCA chamar RPC legado de 5 args com p_ids=null sem validação fail-closed
+  let targetIds: string[] | null = explicitIds;
+  let preservedByEditorialCount = 0;
+
+  if (!ignoreEditorialProtection) {
+    const cutoffIso = new Date(Date.now() - maxAgeHours * 3600_000).toISOString();
+    const cutoffMs = Date.parse(cutoffIso);
+    let candidateItems: NotificationOutboxItem[] = [];
+    let loadedSchema = false;
+
+    if (typeof supabase.schema === 'function') {
+      try {
+        let q = supabase
+          .schema('internal')
+          .from('notification_outbox')
+          .select('id, dedup_key, event_id, event_type, payload, status, attempts, max_attempts, next_retry_at, created_at')
+          .in('status', ['PENDING', 'FAILED'])
+          .order('created_at', { ascending: true })
+          .limit(Math.max(limit, 500));
+        if (explicitIds && typeof q.in === 'function') {
+          q = q.in('id', explicitIds);
+        }
+        const sRes = await q;
+        if (!sRes?.error && Array.isArray(sRes?.data)) {
+          candidateItems = (sRes.data as NotificationOutboxItem[]).filter((r) =>
+            explicitIds
+              ? explicitIds.includes(String(r.id))
+              : r.created_at && Date.parse(String(r.created_at)) <= cutoffMs
+          );
+          loadedSchema = true;
+        }
+      } catch {}
+    }
+
+    if (!loadedSchema) {
+      const opsRes = await supabase.rpc('get_outbox_ops_metrics', {
+        p_recent_runs_limit: 5,
+        p_sample_limit: Math.max(limit, 100),
+      });
+      if (opsRes?.error) {
+        throw new Error(
+          `OUTBOX_EDITORIAL_VALIDATION_READ_FAILED: ${opsRes.error.message || 'get_outbox_ops_metrics unavailable'}`
+        );
+      }
+
+      const attentionRaw = Array.isArray(opsRes?.data?.attentionItems)
+        ? (opsRes.data.attentionItems as any[])
+        : null;
+      if (!attentionRaw) {
+        throw new Error('OUTBOX_EDITORIAL_VALIDATION_READ_FAILED: missing attentionItems in telemetry response');
+      }
+
+      const totalQueueCount =
+        Number(opsRes?.data?.summary?.pending || 0) + Number(opsRes?.data?.summary?.failed || 0);
+
+      const mapped = attentionRaw.map((it): NotificationOutboxItem => {
+        const eventId = String(it.event_id ?? it.eventId ?? '');
+        const createdAt = it.created_at ?? it.createdAt ?? undefined;
+        return {
+          id: String(it.id),
+          dedup_key: String(it.dedup_key || `event:${eventId}`),
+          event_id: eventId,
+          event_type: String(it.event_type ?? it.eventType ?? 'NEWS_HIGH_RELEVANCE'),
+          payload: it.payload,
+          status: String(it.status || 'PENDING').toUpperCase() as OutboxStatus,
+          attempts: Number(it.attempts ?? 0),
+          max_attempts: Number(it.max_attempts ?? it.maxAttempts ?? 5),
+          next_retry_at: String(it.next_retry_at ?? it.nextRetryAt ?? new Date(0).toISOString()),
+          created_at: createdAt ? String(createdAt) : undefined,
+        };
+      });
+
+      candidateItems = explicitIds
+        ? mapped.filter(
+            (it) => (it.status === 'PENDING' || it.status === 'FAILED') && explicitIds.includes(it.id)
+          )
+        : mapped.filter(
+            (it) =>
+              (it.status === 'PENDING' || it.status === 'FAILED') &&
+              it.created_at &&
+              Date.parse(it.created_at) <= cutoffMs
+          );
+
+      if (explicitIds && candidateItems.length < explicitIds.length) {
+        throw new Error(
+          'OUTBOX_EDITORIAL_VALIDATION_READ_FAILED: explicit IDs not verifiable without SQL editorial protection'
+        );
+      }
+
+      if (!explicitIds && totalQueueCount > attentionRaw.length && candidateItems.length === 0) {
+        throw new Error(
+          'OUTBOX_EDITORIAL_VALIDATION_READ_FAILED: backlog exceeds REST sample; apply SQL migration 20261129000001'
+        );
+      }
+    }
+
+    await hydrateOutboxPayloadsFromSupabase(supabase, candidateItems, { strict: true });
+
+    const filtered = filterProtectedCandidatesFailClosed(candidateItems);
+    preservedByEditorialCount = filtered.preserved;
+    if (filtered.eligibleIds.length === 0) {
+      return {
+        dryRun,
+        maxAgeHours,
+        matchedCount: 0,
+        discardedCount: 0,
+        preservedByEditorialCount,
+        sampleIds: [],
+      };
+    }
+    targetIds = filtered.eligibleIds.slice(0, limit);
+  }
+
+  const legacyRpcRes = await supabase.rpc('discard_obsolete_notification_outbox', {
     p_max_age_hours: maxAgeHours,
     p_dry_run: dryRun,
     p_reason: reason,
     p_ids: targetIds,
     p_limit: limit,
   });
-  if (rpcRes?.error) {
-    throw new Error(rpcRes.error.message || 'Falha ao descartar alertas obsoletos na outbox');
+  if (legacyRpcRes?.error) {
+    throw new Error(legacyRpcRes.error.message || 'Falha ao descartar alertas obsoletos na outbox');
   }
-  const data = rpcRes?.data || {};
+  const data = legacyRpcRes?.data || {};
   return {
     dryRun: Boolean(data.dry_run ?? dryRun),
     maxAgeHours: Number(data.max_age_hours ?? maxAgeHours),

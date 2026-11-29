@@ -714,24 +714,24 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                           key={item.id}
                           className="flex flex-wrap items-center justify-between gap-2 p-2 rounded bg-[#0c111d] border border-[#1a2236] text-[10px]"
                         >
-                          <div className="text-zinc-200 space-y-0.5">
-                            <div>
-                              <span className="font-bold">{item.eventId}</span>{' '}
+                          <div className="text-zinc-200 space-y-0.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="font-bold break-all">{item.eventId}</span>
                               <span className="text-zinc-400">
                                 ({item.ageHours.toFixed(1)}h · {item.ageBucket || 'N/A'}
                                 {item.relevanceScore !== undefined ? ` · Rel ${item.relevanceScore}` : ''})
                               </span>
                               {item.editorialProtected && (
-                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                                   PROTEGIDO (RELEVÂNCIA)
                                 </span>
                               )}
                             </div>
                             {item.reason && (
-                              <div className="text-zinc-400">{formatOutboxErrorMessage(item.reason)}</div>
+                              <div className="text-zinc-400 break-words">{formatOutboxErrorMessage(item.reason)}</div>
                             )}
                           </div>
-                          <div className="flex items-center gap-2 text-zinc-400">
+                          <div className="flex flex-wrap items-center gap-2 text-zinc-400">
                             <span>
                               Alvo {item.targetedUsers} · Prev. {item.estimatedDeliveries} · Dup {item.estimatedDuplicates} · Pref {item.estimatedSkippedByPreferences} · Bloq {item.estimatedBlockedByAccess}
                             </span>

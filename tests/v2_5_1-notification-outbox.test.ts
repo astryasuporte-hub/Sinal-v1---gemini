@@ -374,6 +374,9 @@ async function setupIsolatedDatabase(): Promise<PGlite> {
     'supabase/migrations/20261128000001_v2_5_1_outbox_hardening.sql',
     // Executa V2.5.1 duas vezes para comprovar idempotência estrita
     'supabase/migrations/20261128000001_v2_5_1_outbox_hardening.sql',
+    'supabase/migrations/20261129000001_v2_5_1_outbox_editorial_protection.sql',
+    // Executa hardening editorial duas vezes para comprovar idempotência estrita
+    'supabase/migrations/20261129000001_v2_5_1_outbox_editorial_protection.sql',
   ];
 
   for (const mf of migrationFiles) {
@@ -431,6 +434,26 @@ async function main() {
       authBlocked = String(err?.code || '') === '42501' || /permission denied/i.test(String(err?.message));
     }
 
+    let anonEditorialBlocked = false;
+    let authEditorialBlocked = false;
+    try {
+      await db.transaction(async (tx) => {
+        await tx.exec('SET LOCAL ROLE anon');
+        await tx.query(`SELECT public.is_outbox_item_editorial_protected('{}'::jsonb, 'NEWS_HIGH_RELEVANCE', 'e1', NOW(), 72)`);
+      });
+    } catch (err: any) {
+      anonEditorialBlocked = String(err?.code || '') === '42501' || /permission denied/i.test(String(err?.message));
+    }
+
+    try {
+      await db.transaction(async (tx) => {
+        await tx.exec('SET LOCAL ROLE authenticated');
+        await tx.query(`SELECT public.discard_obsolete_notification_outbox(72, TRUE, 'TEST', NULL, 10, FALSE)`);
+      });
+    } catch (err: any) {
+      authEditorialBlocked = String(err?.code || '') === '42501' || /permission denied/i.test(String(err?.message));
+    }
+
     const colCheck = await db.query<{ cnt: number }>(
       `SELECT COUNT(*)::int AS cnt
          FROM information_schema.columns
@@ -440,9 +463,13 @@ async function main() {
     );
 
     assert(
-      anonBlocked && authBlocked && colCheck.rows[0].cnt === 5,
-      'Migração V2.5.1 aplicada 2x de forma idempotente, com colunas de auditoria e bloqueio para anon/authenticated',
-      JSON.stringify({ anonBlocked, authBlocked, cols: colCheck.rows[0].cnt })
+      anonBlocked &&
+        authBlocked &&
+        anonEditorialBlocked &&
+        authEditorialBlocked &&
+        colCheck.rows[0].cnt === 5,
+      'Migrações V2.5.1 aplicadas 2x de forma idempotente, com colunas de auditoria e bloqueio para anon/authenticated (incluindo proteção editorial)',
+      JSON.stringify({ anonBlocked, authBlocked, anonEditorialBlocked, authEditorialBlocked, cols: colCheck.rows[0].cnt })
     );
 
     // -------------------------------------------------------------------------
@@ -567,18 +594,33 @@ async function main() {
     );
     const previewObsJson = previewObsoleteRes.json();
 
-    // Verifica que nada foi mutado na outbox nem em public.notifications
+    // Verifica que nada foi mutado na outbox, public.notifications nem public.subscriptions e que dry_run=true foi diferenciado no histórico
     const statsAfterPreview = await getNotificationOutboxStats();
     const notifsAfterPreview = await db.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM public.notifications`);
+    const subsAfterPreview = await db.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM public.subscriptions`);
+    const dryRunLogs = await db.query<{ dry_run: boolean; mode: string }>(
+      `SELECT dry_run, mode FROM internal.outbox_job_runs WHERE run_id = $1`,
+      [previewObsJson?.runLog?.runId || '']
+    );
     assert(
       previewObsoleteRes.statusCode === 200 &&
         previewObsJson?.dryRun === true &&
         previewObsJson?.claimed === 10 &&
         previewObsJson?.discarded === 10 &&
         statsAfterPreview.pending === 100 &&
-        notifsAfterPreview.rows[0].cnt === 0,
-      'Dry-run identifica 10 itens obsoletos sem mutar outbox nem inserir notificações',
-      JSON.stringify({ previewObsJson, statsAfterPreview, notifCnt: notifsAfterPreview.rows[0].cnt })
+        statsAfterPreview.discarded === 0 &&
+        notifsAfterPreview.rows[0].cnt === 0 &&
+        subsAfterPreview.rows[0].cnt === 4 &&
+        dryRunLogs.rows[0]?.dry_run === true &&
+        dryRunLogs.rows[0]?.mode === 'preview',
+      'Dry-run identifica 10 itens obsoletos sem mutar outbox/notificações/assinaturas e registra telemetria marcada com dry_run=true',
+      JSON.stringify({
+        previewObsJson,
+        statsAfterPreview,
+        notifCnt: notifsAfterPreview.rows[0].cnt,
+        subsCnt: subsAfterPreview.rows[0].cnt,
+        dryRunLog: dryRunLogs.rows[0],
+      })
     );
 
     // -------------------------------------------------------------------------
@@ -927,6 +969,15 @@ async function main() {
     // -------------------------------------------------------------------------
     console.log('\n📋 10. Validação do Rollback V2.5.1 (Preservação Integral dos Registros)');
 
+    const rollbackEditorialSql = fs.readFileSync(
+      path.resolve('supabase/rollbacks/20261129000001_rollback_v2_5_1_outbox_editorial_protection.sql'),
+      'utf8'
+    );
+    await db.exec(rollbackEditorialSql);
+    const rowsAfterEditorialRollback = await db.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM internal.notification_outbox`
+    );
+
     const rollbackSql = fs.readFileSync(
       path.resolve('supabase/rollbacks/20261128000001_rollback_v2_5_1_outbox_hardening.sql'),
       'utf8'
@@ -940,11 +991,16 @@ async function main() {
     );
 
     assert(
-      rowsAfterRollback.rows[0].cnt === 102 &&
+      rowsAfterEditorialRollback.rows[0].cnt === 102 &&
+        rowsAfterRollback.rows[0].cnt === 102 &&
         Array.isArray(v241ClaimTest.rows[0]?.items) &&
         jobRunsTableExists.rows[0].exists_flag === false,
-      'Rollback V2.5.1 reverte objetos aditivos preservando 100% dos 102 registros e restaurando RPCs V2.4.1',
-      JSON.stringify({ rows: rowsAfterRollback.rows[0].cnt, jobRunsExists: jobRunsTableExists.rows[0].exists_flag })
+      'Rollbacks V2.5.1 (editorial + hardening) revertem objetos aditivos preservando 100% dos 102 registros e restaurando RPCs V2.4.1',
+      JSON.stringify({
+        rowsEd: rowsAfterEditorialRollback.rows[0].cnt,
+        rows: rowsAfterRollback.rows[0].cnt,
+        jobRunsExists: jobRunsTableExists.rows[0].exists_flag,
+      })
     );
 
     // -------------------------------------------------------------------------
@@ -1159,18 +1215,41 @@ async function main() {
       { method: 'GET', url: '/api/notifications/process-outbox?mode=ops', headers: { authorization: 'Bearer admin_v251_test_secret' } },
       rateStore503Res
     );
+    setProcessOutboxTestDeps({
+      verifySupabaseAdminSession: async (req: any) => {
+        const auth = String(req?.headers?.authorization || '');
+        if (auth === 'Bearer non_admin_jwt') {
+          return { authorized: false, statusCode: 403, reason: 'NOT_ADMIN', userId: 'usr-regular' };
+        }
+        return { authorized: false, statusCode: 401, reason: 'INVALID_SESSION' };
+      },
+    });
+    const invalidToken401AdminRouterRes = createMockRes();
+    await adminRouterHandler(
+      { method: 'GET', url: '/api/admin/outbox-ops?mode=ops', headers: { authorization: 'Bearer invalid_token_xyz' } },
+      invalidToken401AdminRouterRes
+    );
+    const nonAdmin403AdminRouterRes = createMockRes();
+    await adminRouterHandler(
+      { method: 'GET', url: '/api/admin/outbox-ops?mode=ops', headers: { authorization: 'Bearer non_admin_jwt' } },
+      nonAdmin403AdminRouterRes
+    );
     setProcessOutboxTestDeps(null);
 
     assert(
       nonAdmin403Res.statusCode === 403 &&
+        invalidToken401AdminRouterRes.statusCode === 401 &&
+        nonAdmin403AdminRouterRes.statusCode === 403 &&
         rateLimited429Res.statusCode === 429 &&
         Number(rateLimited429Res.headers['Retry-After']) >= 1 &&
         getReplay405Res.statusCode === 405 &&
         getDiscardMutate405Res.statusCode === 405 &&
         rateStore503Res.statusCode === 503,
-      'JWT comum retorna 403, Rate Limit retorna 429 com Retry-After e 503 fail-closed, e GET mutante em replay/discard retorna 405',
+      'JWT comum retorna 403 e token inválido retorna 401 (incluindo /api/admin/outbox-ops), Rate Limit retorna 429/503 fail-closed e GET mutante retorna 405',
       JSON.stringify({
         c403: nonAdmin403Res.statusCode,
+        adminRouter401: invalidToken401AdminRouterRes.statusCode,
+        adminRouter403: nonAdmin403AdminRouterRes.statusCode,
         c429: rateLimited429Res.statusCode,
         retryAfter: rateLimited429Res.headers['Retry-After'],
         replayGet: getReplay405Res.statusCode,
@@ -1441,7 +1520,27 @@ async function main() {
         ]
       );
 
+      // D) >72h sem relevanceScore e sem public.events -> fail-closed (preservado contra descarte cego!)
+      await dbEditorial.query(
+        `INSERT INTO internal.notification_outbox
+          (dedup_key, event_id, event_type, payload, status, created_at, updated_at, next_retry_at)
+         VALUES ('event:ed-nometa-80h', 'ed-nometa-80h', 'NEWS_HIGH_RELEVANCE', $1::jsonb, 'PENDING', $2::timestamptz, $2::timestamptz, $2::timestamptz)`,
+        [
+          JSON.stringify({
+            eventId: 'ed-nometa-80h',
+            title: 'Sem Metadados Editoriais (80h)',
+            entityIds: ['ent-ed'],
+          }),
+          age80h,
+        ]
+      );
+
       setNotificationEngineTestDeps({
+        isPostgresConfigured: () => true,
+        executeSql: (sql, params) => dbEditorial.query(sql, params),
+        getServerSupabase: () => sbEd as any,
+      });
+      setDistributedLockTestDeps({
         isPostgresConfigured: () => true,
         executeSql: (sql, params) => dbEditorial.query(sql, params),
         getServerSupabase: () => sbEd as any,
@@ -1457,22 +1556,157 @@ async function main() {
       const previewCritical = preview24.previewItems?.find((i) => i.eventId === 'ed-critical-80h');
       const previewRecent36 = preview24.previewItems?.find((i) => i.eventId === 'ed-recent-36h');
       const previewStale80 = preview24.previewItems?.find((i) => i.eventId === 'ed-stale-80h');
+      const previewNometa80 = preview24.previewItems?.find((i) => i.eventId === 'ed-nometa-80h');
 
-      const discard72Apply = await discardObsoleteOutboxItems({ maxAgeHours: 72, dryRun: false, limit: 50 });
+      // Chamada SQL DIRETA (sem TS wrapper): prova proteção editorial nativa no PostgreSQL!
+      const directSqlDiscard = await dbEditorial.query<any>(
+        `SELECT public.discard_obsolete_notification_outbox(72, FALSE, 'DIRECT_SQL_GUARD_TEST', NULL, 500, FALSE) AS res`
+      );
+      const directSqlRes = directSqlDiscard.rows[0]?.res || {};
       const edRowsAfterDiscard = await dbEditorial.query<{ event_id: string; status: string }>(
         `SELECT event_id, status FROM internal.notification_outbox ORDER BY event_id`
       );
       const statusMap = new Map(edRowsAfterDiscard.rows.map((r) => [r.event_id, r.status]));
 
-      // Override explícito: ignoreEditorialProtection=true descarta o item de 80h restante
-      const discard72Override = await discardObsoleteOutboxItems({
-        maxAgeHours: 72,
-        dryRun: false,
-        limit: 50,
-        ignoreEditorialProtection: true,
-      });
+      // Marca ed-nometa-80h como DISCARDED para testar especificamente override em ed-critical-80h
+      await dbEditorial.query(`UPDATE internal.notification_outbox SET status = 'DISCARDED' WHERE event_id = 'ed-nometa-80h'`);
 
-      // Resiliência a timeout no dispatch + respeito a timeBudgetMs via handler
+      // Guardas de segurança para ignoreEditorialProtection via API:
+      // 1) GET bloqueado (405)
+      const overrideGetBlocked = createMockRes();
+      await adminRouterHandler(
+        {
+          method: 'GET',
+          url: '/api/admin/outbox-ops?mode=preview&ignoreEditorialProtection=true',
+          headers: { authorization: 'Bearer admin_v251_test_secret' },
+        },
+        overrideGetBlocked
+      );
+
+      // 2) CRON_SECRET bloqueado (403 ADMIN_REQUIRED_FOR_MODE)
+      const overrideCronBlocked = createMockRes();
+      await processOutboxHandler(
+        {
+          method: 'POST',
+          url: '/api/notifications/process-outbox',
+          headers: { authorization: 'Bearer cron_v251_test_secret' },
+          body: { mode: 'process', limit: 1, ignoreEditorialProtection: true, confirmIgnoreEditorialProtection: true },
+        },
+        overrideCronBlocked
+      );
+
+      // 3) Admin sem confirmIgnoreEditorialProtection bloqueado (400 EDITORIAL_PROTECTION_CONFIRMATION_REQUIRED)
+      const overrideNoConfirmBlocked = createMockRes();
+      await adminRouterHandler(
+        {
+          method: 'POST',
+          url: '/api/admin/outbox-ops',
+          headers: { authorization: 'Bearer admin_v251_test_secret' },
+          body: { mode: 'discard_obsolete', dryRun: false, maxAgeHours: 72, ignoreEditorialProtection: true },
+        },
+        overrideNoConfirmBlocked
+      );
+
+      // 4) Admin com POST + ignoreEditorialProtection=true + confirmIgnoreEditorialProtection=true executa (200)
+      const overrideConfirmedRes = createMockRes();
+      await adminRouterHandler(
+        {
+          method: 'POST',
+          url: '/api/admin/outbox-ops',
+          headers: { authorization: 'Bearer admin_v251_test_secret' },
+          body: {
+            mode: 'discard_obsolete',
+            dryRun: false,
+            maxAgeHours: 72,
+            limit: 50,
+            ignoreEditorialProtection: true,
+            confirmIgnoreEditorialProtection: true,
+          },
+        },
+        overrideConfirmedRes
+      );
+
+      // Fail-closed em modo REST quando leitura de public.events falha e RPC 6-arg ainda não existe
+      const failingEventsSupabase: any = {
+        schema: () => ({
+          from: () => ({
+            select: () => ({
+              in: () => ({
+                order: () => ({
+                  limit: async () => ({ data: null, error: { code: 'PGRST106', message: 'Invalid schema: internal' } }),
+                }),
+              }),
+            }),
+          }),
+        }),
+        from(table: string) {
+          return {
+            select() { return this; },
+            in() {
+              if (table === 'events') {
+                return Promise.resolve({ data: null, error: { code: '57P01', message: 'EVENTS_READ_TIMEOUT' } });
+              }
+              return Promise.resolve({ data: [], error: null });
+            },
+          };
+        },
+        async rpc(fnName: string, args: any = {}) {
+          if (fnName === 'discard_obsolete_notification_outbox' && 'p_ignore_editorial_protection' in args) {
+            return { data: null, error: { code: 'PGRST202', message: 'Could not find the function' } };
+          }
+          if (fnName === 'get_outbox_ops_metrics') {
+            return {
+              data: {
+                summary: { pending: 1, processing: 0, failed: 0, deadLetter: 0, completed: 0, discarded: 0 },
+                recentRuns: [],
+                attentionItems: [
+                  {
+                    id: 'rest-fail-closed-1',
+                    eventId: 'evt-missing-meta',
+                    eventType: 'NEWS_HIGH_RELEVANCE',
+                    status: 'PENDING',
+                    attempts: 0,
+                    maxAttempts: 5,
+                    createdAt: age80h,
+                  },
+                ],
+              },
+              error: null,
+            };
+          }
+          if (fnName === 'acquire_distributed_job_lock') {
+            return { data: { acquired: true, owner_id: 'test-owner' }, error: null };
+          }
+          if (fnName === 'release_distributed_job_lock') {
+            return { data: { released: true }, error: null };
+          }
+          if (fnName === 'check_and_increment_rate_limit') {
+            return { data: { allowed: true, current: 1, limit: 20, retry_after: 0, remaining: 19 }, error: null };
+          }
+          return { data: { matched_count: 0, discarded_count: 0 }, error: null };
+        },
+      };
+
+      setDistributedLockTestDeps({
+        isPostgresConfigured: () => false,
+        getServerSupabase: () => failingEventsSupabase,
+      });
+      setNotificationOutboxTestDeps({
+        isPostgresConfigured: () => false,
+        getServerSupabase: () => failingEventsSupabase,
+      });
+      const failClosedRestRes = createMockRes();
+      await adminRouterHandler(
+        {
+          method: 'POST',
+          url: '/api/admin/outbox-ops',
+          headers: { authorization: 'Bearer admin_v251_test_secret' },
+          body: { mode: 'discard_obsolete', dryRun: false, maxAgeHours: 72 },
+        },
+        failClosedRestRes
+      );
+
+      // Restaura DB editorial para testar timeout + timeBudgetMs
       await dbEditorial.query(`UPDATE internal.notification_outbox SET status = 'DISCARDED' WHERE event_id = 'ed-recent-36h'`);
       await enqueueNotificationOutbox(
         { eventId: 'ed-timeout-1', title: 'Teste Timeout Dispatch 1', relevanceScore: 92, entityIds: ['ent-ed'] },
@@ -1551,12 +1785,21 @@ async function main() {
           previewRecent36?.editorialProtected === true &&
           previewRecent36?.predictedOutcome === 'PROCESS' &&
           previewStale80?.predictedOutcome === 'DISCARD_OBSOLETE' &&
-          discard72Apply.preservedByEditorialCount === 1 &&
-          discard72Apply.discardedCount === 1 &&
+          previewNometa80?.editorialProtected === true &&
+          Number(directSqlRes.preserved_by_editorial_count) === 2 &&
+          Number(directSqlRes.discarded_count) === 1 &&
           statusMap.get('ed-critical-80h') === 'PENDING' &&
+          statusMap.get('ed-nometa-80h') === 'PENDING' &&
           statusMap.get('ed-recent-36h') === 'PENDING' &&
           statusMap.get('ed-stale-80h') === 'DISCARDED' &&
-          discard72Override.discardedCount === 1 &&
+          overrideGetBlocked.statusCode === 405 &&
+          overrideCronBlocked.statusCode === 403 &&
+          overrideNoConfirmBlocked.statusCode === 400 &&
+          overrideNoConfirmBlocked.json()?.error === 'EDITORIAL_PROTECTION_CONFIRMATION_REQUIRED' &&
+          overrideConfirmedRes.statusCode === 200 &&
+          overrideConfirmedRes.json()?.discardResult?.discardedCount === 1 &&
+          failClosedRestRes.statusCode === 503 &&
+          failClosedRestRes.json()?.error === 'OUTBOX_EDITORIAL_VALIDATION_READ_FAILED' &&
           timeoutRes.statusCode === 200 &&
           timeoutRow.rows[0]?.status === 'FAILED' &&
           String(timeoutRow.rows[0]?.last_error || '').includes('ETIMEDOUT_SIMULATED_DISPATCH') &&
@@ -1566,18 +1809,19 @@ async function main() {
           budgetJson?.stoppedByTimeBudget === true &&
           thirdRow.rows[0]?.status === 'PENDING' &&
           dispatchCalls >= 2,
-        'Proteção editorial preserva alertas críticos/relevantes, timeout vai para FAILED sem duplicar e timeBudgetMs limita batches',
+        'Proteção editorial SQL/TS fail-closed, guardas de override (405/403/400/200), timeout -> FAILED e timeBudgetMs validados',
         JSON.stringify({
           previewCritical,
-          previewRecent36,
-          previewStale80,
-          discard72Apply,
+          previewNometa80,
+          directSqlRes,
           statusMap: Object.fromEntries(statusMap),
-          discard72Override,
-          timeoutJson: timeoutRes.json(),
+          overrideGet: overrideGetBlocked.statusCode,
+          overrideCron: overrideCronBlocked.statusCode,
+          overrideNoConfirm: overrideNoConfirmBlocked.statusCode,
+          overrideConfirmed: overrideConfirmedRes.statusCode,
+          failClosedRest: { code: failClosedRestRes.statusCode, body: failClosedRestRes.json() },
           timeoutRow: timeoutRow.rows[0],
           budgetJson,
-          thirdRow: thirdRow.rows[0],
         })
       );
     } finally {
@@ -1606,6 +1850,8 @@ async function main() {
     const errLocked = formatOutboxErrorMessage('OUTBOX_WORKER_ALREADY_RUNNING');
     const errRate = formatOutboxErrorMessage('RATE_LIMIT_EXCEEDED');
     const errEditorial = formatOutboxErrorMessage('PRESERVED_BY_EDITORIAL_RELEVANCE');
+    const errFailClosed = formatOutboxErrorMessage('OUTBOX_EDITORIAL_VALIDATION_READ_FAILED');
+    const errConfirmOverride = formatOutboxErrorMessage('EDITORIAL_PROTECTION_CONFIRMATION_REQUIRED');
 
     assert(
       adminOpsSrc.includes('Notification Outbox — Central de Notificações') &&
@@ -1619,13 +1865,16 @@ async function main() {
         adminMobileSrc.includes('Briefings & Notificações') &&
         errLocked.includes('já existe outra execução'.replace('j', 'J')) &&
         errRate.includes('Limite temporário') &&
-        errEditorial.includes('regras editoriais'),
+        errEditorial.includes('regras editoriais') &&
+        errFailClosed.includes('fail-closed') &&
+        errConfirmOverride.includes('confirmação administrativa explícita'),
       'Admin Center expõe título, 6 controles separados, blocos de deduplicação/preferências, proteção editorial, mobile integrado e erros traduzidos',
       JSON.stringify({
         missingButtons,
         hasTitle: adminOpsSrc.includes('Notification Outbox — Central de Notificações'),
         hasMobileMount: adminMobileSrc.includes('<AdminBriefingOpsPanel'),
-        errLocked,
+        errFailClosed,
+        errConfirmOverride,
       })
     );
   } finally {

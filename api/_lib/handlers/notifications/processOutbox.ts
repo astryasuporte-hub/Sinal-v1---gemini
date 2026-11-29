@@ -233,6 +233,41 @@ export default async function handler(req: any, res: any) {
       body?.ignoreEditorialProtection ?? urlObj.searchParams.get('ignoreEditorialProtection'),
       false
     );
+    const confirmIgnoreEditorialProtection = parseBoolFlag(
+      body?.confirmIgnoreEditorialProtection,
+      false
+    );
+
+    if (ignoreEditorialProtection) {
+      if (req.method !== 'POST') {
+        return sendJson(res, 405, {
+          success: false,
+          error: 'METHOD_NOT_ALLOWED',
+          mode,
+          message: 'Uso de ignoreEditorialProtection exige método POST administrativo.',
+        });
+      }
+      if (!auth.isAdmin) {
+        return sendJson(res, 403, {
+          success: false,
+          error: 'ADMIN_REQUIRED_FOR_MODE',
+          mode,
+          message: 'Somente administradores autenticados podem desativar a proteção editorial.',
+        });
+      }
+      const isMutatingEditorialOverride =
+        mode === 'process' || (mode === 'discard_obsolete' && !parseBoolFlag(rawDryRun, true));
+      if (isMutatingEditorialOverride && !confirmIgnoreEditorialProtection) {
+        return sendJson(res, 400, {
+          success: false,
+          error: 'EDITORIAL_PROTECTION_CONFIRMATION_REQUIRED',
+          mode,
+          message:
+            'Desativar a proteção editorial em operação mutante exige confirmação explícita (confirmIgnoreEditorialProtection=true).',
+        });
+      }
+    }
+
     const maxPerUserPerWindow = parseOptionalNumber(
       body?.maxPerUserPerWindow ?? urlObj.searchParams.get('maxPerUserPerWindow')
     );
@@ -391,7 +426,15 @@ export default async function handler(req: any, res: any) {
 
         const runRecorded = await recordOutboxJobRun({
           ...runLog,
-          meta: { maxAgeHours: discardResult.maxAgeHours, reason },
+          meta: {
+            maxAgeHours: discardResult.maxAgeHours,
+            reason,
+            ignoreEditorialProtection,
+            confirmIgnoreEditorialProtection: ignoreEditorialProtection
+              ? confirmIgnoreEditorialProtection
+              : false,
+            preservedByEditorialCount: discardResult.preservedByEditorialCount,
+          },
         });
         console.info('[NotificationOutboxWorker]', JSON.stringify({ ...runLog, runRecorded }));
 
@@ -399,6 +442,7 @@ export default async function handler(req: any, res: any) {
           success: true,
           mode: 'discard_obsolete',
           dryRun: discardResult.dryRun,
+          editorialProtectedCount: discardResult.preservedByEditorialCount,
           discardResult,
           statsAfter,
           runRecorded,
@@ -613,6 +657,15 @@ export default async function handler(req: any, res: any) {
         success: false,
         error: 'OUTBOX_LOCK_STORE_UNAVAILABLE',
         message: 'Armazenamento de trava distribuída indisponível no momento (fail-closed).',
+      });
+    }
+    const errMsg = String(err?.message || '');
+    if (errMsg.includes('OUTBOX_EDITORIAL_VALIDATION_READ_FAILED')) {
+      return sendJson(res, 503, {
+        success: false,
+        error: 'OUTBOX_EDITORIAL_VALIDATION_READ_FAILED',
+        message:
+          'Leitura de metadados editoriais indisponível no momento; descarte bloqueado por segurança (fail-closed).',
       });
     }
     return sendJson(res, 500, {
