@@ -67,6 +67,7 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
   // Preferências individuais do usuário autenticado
   const [morningEnabled, setMorningEnabled] = useState(true);
   const [eveningEnabled, setEveningEnabled] = useState(true);
+  const [weekendEdition, setWeekendEdition] = useState(false);
   const [morningTime, setMorningTime] = useState('07:00');
   const [eveningTime, setEveningTime] = useState('20:00');
   const [timezone, setTimezone] = useState('America/Sao_Paulo');
@@ -136,6 +137,7 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
       setEmailAddress('');
       setMorningEnabled(true);
       setEveningEnabled(true);
+      setWeekendEdition(false);
       setMorningTime('07:00');
       setEveningTime('20:00');
       setTimezone('America/Sao_Paulo');
@@ -150,6 +152,7 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
     setEmailAddress(currentUser.email || '');
     setMorningEnabled(true);
     setEveningEnabled(true);
+    setWeekendEdition(false);
     setMorningTime('07:00');
     setEveningTime('20:00');
     setTimezone('America/Sao_Paulo');
@@ -169,6 +172,7 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
         if (p.updatedAt) setPrefsUpdatedAt(p.updatedAt);
         if (typeof p.morningEnabled === 'boolean') setMorningEnabled(p.morningEnabled);
         if (typeof p.eveningEnabled === 'boolean') setEveningEnabled(p.eveningEnabled);
+        if (typeof p.weekendEdition === 'boolean') setWeekendEdition(p.weekendEdition);
       }
 
       const briefingsCache = localStorage.getItem(briefingService.getUserCacheKey(currentUser.id));
@@ -195,6 +199,7 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
           const nextEmail = prefs.briefing_email || currentUser.email || '';
           const nextMorning = typeof prefs.email_morning_briefing === 'boolean' ? prefs.email_morning_briefing : true;
           const nextEvening = typeof prefs.email_evening_briefing === 'boolean' ? prefs.email_evening_briefing : true;
+          const nextWeekend = typeof prefs.weekend_edition === 'boolean' ? prefs.weekend_edition : false;
           const nextMorningTime = prefs.morning_time || '07:00';
           const nextEveningTime = prefs.evening_time || '20:00';
           const nextTz = prefs.timezone || 'America/Sao_Paulo';
@@ -203,6 +208,7 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
           setEmailAddress(nextEmail);
           setMorningEnabled(nextMorning);
           setEveningEnabled(nextEvening);
+          setWeekendEdition(nextWeekend);
           setMorningTime(nextMorningTime);
           setEveningTime(nextEveningTime);
           setTimezone(nextTz);
@@ -215,6 +221,7 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
                 emailAddress: nextEmail,
                 morningEnabled: nextMorning,
                 eveningEnabled: nextEvening,
+                weekendEdition: nextWeekend,
                 morningTime: nextMorningTime,
                 eveningTime: nextEveningTime,
                 timezone: nextTz,
@@ -348,6 +355,7 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
     const res = await userService.updateUserPreferencesDetailed(currentUser.id, {
       email_morning_briefing: field === 'morning' ? nextValue : morningEnabled,
       email_evening_briefing: field === 'evening' ? nextValue : eveningEnabled,
+      weekend_edition: weekendEdition,
       morning_time: morningTime,
       evening_time: eveningTime,
       timezone,
@@ -371,6 +379,7 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
           emailAddress: emailAddress || currentUser.email || '',
           morningEnabled: field === 'morning' ? nextValue : morningEnabled,
           eveningEnabled: field === 'evening' ? nextValue : eveningEnabled,
+          weekendEdition,
           morningTime,
           eveningTime,
           timezone,
@@ -890,7 +899,12 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
                         {ev.sources && ev.sources.length > 0 && (
                           <>
                             <span>·</span>
-                            <span>{ev.sources.length} {ev.sources.length === 1 ? 'fonte apurada' : 'fontes apuradas'}</span>
+                            <span>
+                              {ev.sources.length} {ev.sources.length === 1 ? 'fonte apurada' : 'fontes apuradas'}
+                              {ev.sources.some((s) => s.sourceName)
+                                ? ` (${ev.sources.map((s) => s.sourceName).filter(Boolean).slice(0, 3).join(', ')})`
+                                : ''}
+                            </span>
                           </>
                         )}
                         {ev.relativeTime && (
@@ -1091,6 +1105,24 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
                 </div>
               </div>
 
+              {/* Edição aos fins de semana */}
+              <div className="p-3.5 rounded-xl bg-[#111317] border border-zinc-800/80 flex items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-xs sm:text-sm font-semibold text-white">Edição aos fins de semana</h4>
+                  <p className="text-[11px] text-zinc-400">Gerar e entregar briefings também aos sábados e domingos</p>
+                </div>
+                <label className="relative inline-flex items-center cursor-pointer min-h-[44px] min-w-[44px] justify-center shrink-0">
+                  <input
+                    id="briefing-weekend-edition"
+                    type="checkbox"
+                    checked={weekendEdition}
+                    onChange={(e) => setWeekendEdition(e.target.checked)}
+                    className="sr-only peer"
+                  />
+                  <div className="w-11 h-6 bg-zinc-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-black after:content-[''] after:absolute after:top-[12px] after:left-[4px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-white peer-checked:after:bg-black" />
+                </label>
+              </div>
+
               {/* Fuso Horário & Última alteração */}
               <div className="p-3.5 rounded-xl bg-[#111317] border border-zinc-800/80 space-y-2">
                 <div className="flex items-center justify-between gap-3">
@@ -1101,12 +1133,45 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
                     id="briefing-timezone"
                     value={timezone}
                     onChange={(e) => setTimezone(e.target.value)}
-                    className="bg-[#181a22] border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white outline-none focus:border-zinc-500 min-h-[36px]"
+                    className="bg-[#181a22] border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white outline-none focus:border-zinc-500 min-h-[36px] max-w-[220px]"
                   >
-                    <option value="America/Sao_Paulo">America/Sao_Paulo</option>
-                    <option value="America/Manaus">America/Manaus</option>
-                    <option value="America/Fortaleza">America/Fortaleza</option>
-                    <option value="UTC">UTC</option>
+                    {[
+                      'America/Sao_Paulo',
+                      'America/Manaus',
+                      'America/Fortaleza',
+                      'America/Recife',
+                      'America/Cuiaba',
+                      'America/Rio_Branco',
+                      'America/New_York',
+                      'America/Los_Angeles',
+                      'Europe/London',
+                      'Europe/Lisbon',
+                      'Europe/Madrid',
+                      'Asia/Tokyo',
+                      'UTC',
+                      ...(timezone &&
+                      ![
+                        'America/Sao_Paulo',
+                        'America/Manaus',
+                        'America/Fortaleza',
+                        'America/Recife',
+                        'America/Cuiaba',
+                        'America/Rio_Branco',
+                        'America/New_York',
+                        'America/Los_Angeles',
+                        'Europe/London',
+                        'Europe/Lisbon',
+                        'Europe/Madrid',
+                        'Asia/Tokyo',
+                        'UTC'
+                      ].includes(timezone)
+                        ? [timezone]
+                        : [])
+                    ].map((tzOption) => (
+                      <option key={tzOption} value={tzOption}>
+                        {tzOption}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 {prefsUpdatedAt && (
@@ -1187,6 +1252,7 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
                       briefing_email: cleanEmail,
                       email_morning_briefing: morningEnabled,
                       email_evening_briefing: eveningEnabled,
+                      weekend_edition: weekendEdition,
                       morning_time: morningTime,
                       evening_time: eveningTime,
                       timezone
@@ -1207,6 +1273,7 @@ export const BriefingView: React.FC<BriefingViewProps> = ({
                       emailAddress: cleanEmail,
                       morningEnabled,
                       eveningEnabled,
+                      weekendEdition,
                       morningTime,
                       eveningTime,
                       timezone,

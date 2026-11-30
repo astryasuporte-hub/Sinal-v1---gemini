@@ -317,6 +317,115 @@ export const briefingService = {
         } catch {}
       }
 
+      // Hidratação best-effort de fontes reais quando o evento veio apenas com colunas mínimas de public.events
+      const eventIdsNeedingSources = Array.from(
+        new Set(
+          items
+            .map((it: any) => (it.event_id ? String(it.event_id) : null))
+            .filter((eid: string | null): eid is string => Boolean(eid))
+            .filter((eid: string) => {
+              const ev = eventsMap.get(eid);
+              return !ev || !ev.sources || ev.sources.length === 0;
+            })
+        )
+      );
+
+      const hydratedSourcesByEvent = new Map<string, Event['sources']>();
+      if (eventIdsNeedingSources.length > 0) {
+        try {
+          const eaRes = await client
+            .from('event_articles')
+            .select('event_id, article_id')
+            .in('event_id', eventIdsNeedingSources);
+          const eaRows = !eaRes?.error && Array.isArray(eaRes?.data) ? eaRes.data : [];
+          const articleIds = Array.from(
+            new Set(eaRows.map((r: any) => String(r?.article_id || '')).filter(Boolean))
+          );
+
+          if (articleIds.length > 0) {
+            const artRes = await client
+              .from('articles')
+              .select('id, source_id, title, url, published_at')
+              .in('id', articleIds);
+            const artRows = !artRes?.error && Array.isArray(artRes?.data) ? artRes.data : [];
+            const sourceIds = Array.from(
+              new Set(artRows.map((a: any) => String(a?.source_id || '')).filter(Boolean))
+            );
+            const sourceMap = new Map<string, { name: string; domain?: string }>();
+
+            if (sourceIds.length > 0) {
+              let srcRes = await client
+                .from('news_sources')
+                .select('id, name, domain')
+                .in('id', sourceIds);
+              if (srcRes?.error || !Array.isArray(srcRes?.data) || srcRes.data.length === 0) {
+                srcRes = await client
+                  .from('sources')
+                  .select('id, name, domain')
+                  .in('id', sourceIds);
+              }
+              for (const s of (!srcRes?.error && Array.isArray(srcRes?.data) ? srcRes.data : [])) {
+                if (s?.id && s?.name) {
+                  sourceMap.set(String(s.id), {
+                    name: String(s.name),
+                    domain: s.domain ? String(s.domain) : undefined
+                  });
+                }
+              }
+            }
+
+            const artById = new Map<string, any>();
+            for (const a of artRows) {
+              if (a?.id) artById.set(String(a.id), a);
+            }
+
+            for (const ea of eaRows) {
+              const eid = String(ea?.event_id || '');
+              const art = artById.get(String(ea?.article_id || ''));
+              if (!eid || !art) continue;
+              const srcInfo = sourceMap.get(String(art.source_id || ''));
+              const list = hydratedSourcesByEvent.get(eid) || [];
+              const sourceName = srcInfo?.name || 'Veículo apurado';
+              if (!list.some((x) => x.sourceName === sourceName && x.url === (art.url || ''))) {
+                list.push({
+                  id: String(art.id || art.source_id || sourceName),
+                  sourceName,
+                  domain: srcInfo?.domain || '',
+                  headline: String(art.title || ''),
+                  url: String(art.url || ''),
+                  publishedAt: String(art.published_at || new Date().toISOString())
+                });
+                hydratedSourcesByEvent.set(eid, list);
+              }
+            }
+          }
+        } catch {}
+
+        try {
+          const esRes = await client
+            .from('event_sources')
+            .select('event_id, source_id, source_name, domain, headline, url, published_at')
+            .in('event_id', eventIdsNeedingSources);
+          const esRows = !esRes?.error && Array.isArray(esRes?.data) ? esRes.data : [];
+          for (const es of esRows) {
+            const eid = String(es?.event_id || '');
+            if (!eid || !es?.source_name) continue;
+            const list = hydratedSourcesByEvent.get(eid) || [];
+            if (!list.some((x) => x.sourceName === es.source_name)) {
+              list.push({
+                id: String(es.source_id || es.source_name),
+                sourceName: String(es.source_name),
+                domain: String(es.domain || ''),
+                headline: String(es.headline || ''),
+                url: String(es.url || ''),
+                publishedAt: String(es.published_at || new Date().toISOString())
+              });
+              hydratedSourcesByEvent.set(eid, list);
+            }
+          }
+        } catch {}
+      }
+
       const now = new Date();
       const todayStr = now.toLocaleDateString('pt-BR');
       const yesterday = new Date(now);
@@ -332,13 +441,19 @@ export const briefingService = {
         const relatedEvents: Event[] = briefingItems
           .map((it: any, idx: number) => {
             const evId = it.event_id ? String(it.event_id) : null;
-            const resolvedEvent =
+            let resolvedEvent =
               evId && eventsMap.has(evId)
                 ? eventsMap.get(evId)!
                 : it.events
                   ? mapDbEventToFrontendEvent(it.events)
                   : null;
             if (resolvedEvent) {
+              if ((!resolvedEvent.sources || resolvedEvent.sources.length === 0) && hydratedSourcesByEvent.has(resolvedEvent.id)) {
+                resolvedEvent = {
+                  ...resolvedEvent,
+                  sources: hydratedSourcesByEvent.get(resolvedEvent.id)!
+                };
+              }
               const sec = mapBriefingSectionLabel(it.section);
               itemSections[resolvedEvent.id] = {
                 code: sec.code,

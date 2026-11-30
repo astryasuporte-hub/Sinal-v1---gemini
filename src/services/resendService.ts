@@ -291,17 +291,25 @@ class ResendService {
   /**
    * Obtém o HTML compilado da publicação editorial (Resumo Matinal ou Noturno) com os eventos reais
    */
-  async getEditorialPreview(type: 'morning' | 'evening' = 'morning', events?: any[]): Promise<string> {
+  async getEditorialPreview(
+    type: 'morning' | 'evening' = 'morning',
+    events?: any[],
+    options?: { customTitle?: string; customSubtitle?: string }
+  ): Promise<string> {
     try {
+      const headers = await this.getAuthHeaders();
       const res = await fetch('/api/resend/preview', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           type,
+          customTitle: options?.customTitle,
+          customSubtitle: options?.customSubtitle,
           events: events && events.length > 0 ? events.map(e => ({
             id: e.id,
             title: e.title,
             summary: e.summary,
+            whyItMatters: e.whyItMatters,
             category: e.category,
             imageUrl: e.imageUrl,
             relativeTime: e.relativeTime,
@@ -421,64 +429,143 @@ class ResendService {
   }
 
   /**
-   * Consulta os dados agregados e eventos de webhooks do Resend
+   * Consulta os dados agregados e eventos de webhooks do Resend (autenticado e sem PII)
    */
   async getWebhookEvents(): Promise<{
     ok: boolean;
+    statusCode?: number;
+    error?: string;
+    webhookConfigured?: boolean;
     counts: ResendWebhookCounts;
     recentEvents: ResendWebhookItem[];
   }> {
-    try {
-      const res = await fetch('/api/resend/webhook');
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch (e) {
-      console.warn('[ResendService] Falha ao consultar webhooks:', e);
-    }
-    return {
-      ok: false,
-      counts: { delivered: 0, opened: 0, clicked: 0, bounced: 0, complained: 0 },
-      recentEvents: []
+    const emptyCounts: ResendWebhookCounts = {
+      delivered: 0,
+      opened: 0,
+      clicked: 0,
+      bounced: 0,
+      complained: 0
     };
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetch('/api/resend/webhook', {
+        method: 'GET',
+        headers
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        return {
+          ok: false,
+          statusCode: res.status,
+          error: data?.message || data?.error || `Falha ao consultar webhooks (HTTP ${res.status})`,
+          counts: emptyCounts,
+          recentEvents: []
+        };
+      }
+
+      const rawList = Array.isArray(data?.recentEvents) ? data.recentEvents : [];
+      const recentEvents: ResendWebhookItem[] = rawList.map((ev: any) => {
+        const rawType = String(ev?.rawType || ev?.type || '').trim();
+        const normalizedType = rawType.toLowerCase().replace(/^email\./, '');
+        const deliveryStatus = ev?.deliveryStatus ? String(ev.deliveryStatus) : '';
+        return {
+          id: String(ev?.id || ev?.svixId || `${normalizedType}_${Date.now()}`),
+          type: normalizedType || 'unknown',
+          rawType: rawType || normalizedType || 'unknown',
+          emailId: String(ev?.emailId || ev?.providerMessageId || ev?.id || ''),
+          recipient: String(ev?.recipient || 'Protegido (sem PII)'),
+          subject: String(
+            ev?.subject || (deliveryStatus ? `Status entrega: ${deliveryStatus}` : 'Evento webhook Resend')
+          ),
+          timestamp: String(ev?.timestamp || new Date().toISOString()),
+          link: ev?.link ? String(ev.link) : undefined
+        };
+      });
+
+      const counts: ResendWebhookCounts = data?.counts
+        ? {
+            delivered: Number(data.counts.delivered || 0),
+            opened: Number(data.counts.opened || 0),
+            clicked: Number(data.counts.clicked || 0),
+            bounced: Number(data.counts.bounced || 0),
+            complained: Number(data.counts.complained || 0)
+          }
+        : recentEvents.reduce<ResendWebhookCounts>(
+            (acc, ev) => {
+              if (ev.type === 'delivered') acc.delivered += 1;
+              else if (ev.type === 'opened') acc.opened += 1;
+              else if (ev.type === 'clicked') acc.clicked += 1;
+              else if (ev.type === 'bounced') acc.bounced += 1;
+              else if (ev.type === 'complained') acc.complained += 1;
+              return acc;
+            },
+            { ...emptyCounts }
+          );
+
+      return {
+        ok: Boolean(data?.ok ?? true),
+        statusCode: res.status,
+        webhookConfigured: typeof data?.webhookConfigured === 'boolean' ? data.webhookConfigured : undefined,
+        counts,
+        recentEvents
+      };
+    } catch (e: any) {
+      console.warn('[ResendService] Falha ao consultar webhooks:', e);
+      return {
+        ok: false,
+        error: e?.message || 'Erro de comunicação ao consultar webhooks.',
+        counts: emptyCounts,
+        recentEvents: []
+      };
+    }
   }
 
   /**
-   * Dispara um evento simulado para o endpoint /api/resend/webhook (útil para testes do painel)
+   * Dispara um evento simulado para o endpoint /api/resend/webhook (respeitando retorno real Svix/HMAC do servidor)
    */
   async simulateWebhookEvent(
     type: 'delivered' | 'opened' | 'clicked' | 'bounced',
     customData?: { emailId?: string; recipient?: string; subject?: string; link?: string }
-  ): Promise<{ success: boolean; eventType: string; eventId?: string }> {
+  ): Promise<{
+    success: boolean;
+    statusCode?: number;
+    eventType: string;
+    eventId?: string;
+    message?: string;
+  }> {
     const recipient = customData?.recipient || this.getStoredSubscriberEmail();
     const emailId = customData?.emailId || `sim_${Date.now()}`;
     const subject = customData?.subject || 'FatosBR • Briefing Executivo';
 
     try {
+      const headers = await this.getAuthHeaders();
       const res = await fetch('/api/resend/webhook', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           type: `email.${type}`,
           created_at: new Date().toISOString(),
           data: {
             email_id: emailId,
-            to: [recipient],
+            to: recipient ? [recipient] : [],
             subject: subject,
             click: type === 'clicked' ? { link: customData?.link || 'https://app.fatosbr.com.br/?tab=briefings' } : undefined
           }
         })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       return {
-        success: res.ok,
+        success: Boolean(res.ok && data?.success !== false),
+        statusCode: res.status,
         eventType: type,
-        eventId: data.eventId
+        eventId: data?.eventId,
+        message: data?.message || data?.error || (res.ok ? undefined : `HTTP ${res.status}`)
       };
     } catch (err: any) {
       return {
         success: false,
-        eventType: type
+        eventType: type,
+        message: err?.message || 'Falha de comunicação com o servidor'
       };
     }
   }
@@ -488,7 +575,11 @@ class ResendService {
    */
   async getConfig(): Promise<{ success: boolean; sender: string; keyMasked: string; hasKey: boolean }> {
     try {
-      const res = await fetch('/api/resend/config');
+      const headers = await this.getAuthHeaders();
+      const res = await fetch('/api/resend/config', {
+        method: 'GET',
+        headers
+      });
       if (res.ok) {
         return await res.json();
       }
@@ -508,18 +599,19 @@ class ResendService {
    */
   async updateConfig(apiKey?: string, sender?: string): Promise<{ success: boolean; message: string; sender?: string; keyMasked?: string }> {
     try {
+      const headers = await this.getAuthHeaders();
       const res = await fetch('/api/resend/config', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           apiKey: apiKey?.trim() || undefined,
           sender: sender?.trim() || undefined
         })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       return {
-        success: res.ok && data.success,
-        message: data.message || (res.ok ? 'Configurações salvas' : 'Falha ao salvar'),
+        success: Boolean(res.ok && data.success),
+        message: data.message || data.error || (res.ok ? 'Configurações salvas' : `Falha ao salvar (HTTP ${res.status})`),
         sender: data.sender,
         keyMasked: data.keyMasked
       };

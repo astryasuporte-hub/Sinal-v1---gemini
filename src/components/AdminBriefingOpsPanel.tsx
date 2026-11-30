@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import {
   adminService,
+  BriefingDryRunResultDto,
   BriefingOpsSnapshotDto,
   formatOutboxErrorMessage,
   OutboxActionResultDto,
@@ -71,6 +72,31 @@ export const AdminBriefingOpsPanel: React.FC = () => {
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionResult, setActionResult] = useState<OutboxActionResultDto | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation>(null);
+
+  const [dryRunType, setDryRunType] = useState<'AUTO' | 'MORNING' | 'EVENING'>('AUTO');
+  const [dryRunRespectSchedule, setDryRunRespectSchedule] = useState<boolean>(true);
+  const [dryRunMaxUsers, setDryRunMaxUsers] = useState<number>(25);
+  const [isRunningBriefingDryRun, setIsRunningBriefingDryRun] = useState(false);
+  const [briefingDryRunError, setBriefingDryRunError] = useState<string | null>(null);
+  const [briefingDryRunResult, setBriefingDryRunResult] = useState<BriefingDryRunResultDto | null>(null);
+
+  const handleRunBriefingDryRun = async () => {
+    setIsRunningBriefingDryRun(true);
+    setBriefingDryRunError(null);
+    const res = await adminService.runBriefingDryRun({
+      type: dryRunType,
+      respectSchedule: dryRunRespectSchedule,
+      maxUsers: dryRunMaxUsers,
+    });
+    setIsRunningBriefingDryRun(false);
+    if (!res.success || !res.result) {
+      setBriefingDryRunError(
+        formatOutboxErrorMessage(res.error || 'Falha ao simular geração de briefings.')
+      );
+      return;
+    }
+    setBriefingDryRunResult(res.result);
+  };
 
   const loadSnapshot = useCallback(async () => {
     setLoading(true);
@@ -221,6 +247,9 @@ export const AdminBriefingOpsPanel: React.FC = () => {
               </div>
               <div className="text-[11px] text-zinc-500 font-mono tabular-nums">
                 Total: {snapshot.briefingsSummary.total} · Falhas: {snapshot.briefingsSummary.byStatus.FAILED}
+                {typeof snapshot.briefingsSummary.averageDurationMs === 'number' && snapshot.briefingsSummary.averageDurationMs > 0
+                  ? ` · Média: ${snapshot.briefingsSummary.averageDurationMs}ms`
+                  : ''}
               </div>
             </div>
 
@@ -246,7 +275,8 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                 {snapshot.schedulesSummary.recipientsWithEmailCount}
               </div>
               <div className="text-[11px] text-zinc-500 font-mono tabular-nums">
-                Manhã: {snapshot.schedulesSummary.eligibleMorningUsers} · Noite: {snapshot.schedulesSummary.eligibleEveningUsers}
+                E-mail M/N: {snapshot.schedulesSummary.eligibleMorningUsers}/{snapshot.schedulesSummary.eligibleEveningUsers}
+                {' · '}App M/N: {snapshot.schedulesSummary.inAppMorningUsers ?? snapshot.schedulesSummary.eligibleMorningUsers}/{snapshot.schedulesSummary.inAppEveningUsers ?? snapshot.schedulesSummary.eligibleEveningUsers}
               </div>
             </div>
 
@@ -303,6 +333,123 @@ export const AdminBriefingOpsPanel: React.FC = () => {
               </div>
             </div>
           )}
+
+          {/* Simulador Dry-Run do Briefing Engine (V2.5.2) */}
+          <div className="p-4 rounded-xl bg-[#0a0e17] border border-[#182136] space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-2.5 border-b border-[#182136]">
+              <div>
+                <h4 className="text-xs sm:text-sm font-bold text-white flex items-center gap-2">
+                  <Eye className="w-4 h-4 text-sky-400 shrink-0" />
+                  <span>Briefing Engine — Simulação Segura (Dry-Run)</span>
+                </h4>
+                <p className="text-[11px] text-zinc-400 mt-0.5">
+                  Valida elegibilidade por fuso horário, preferências, eventos reais e seleção editorial sem gravar no banco e sem enviar e-mails.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <select
+                  aria-label="Edição da simulação"
+                  value={dryRunType}
+                  onChange={(e) => setDryRunType(e.target.value as 'AUTO' | 'MORNING' | 'EVENING')}
+                  className="bg-[#111625] border border-[#24304d] rounded-lg px-2 py-1 text-zinc-200 font-mono"
+                >
+                  <option value="AUTO">AUTO (por fuso)</option>
+                  <option value="MORNING">MORNING</option>
+                  <option value="EVENING">EVENING</option>
+                </select>
+
+                <select
+                  aria-label="Limite de usuários na simulação"
+                  value={dryRunMaxUsers}
+                  onChange={(e) => setDryRunMaxUsers(Number(e.target.value) || 25)}
+                  className="bg-[#111625] border border-[#24304d] rounded-lg px-2 py-1 text-zinc-200 font-mono"
+                >
+                  <option value={10}>10 usuários</option>
+                  <option value={25}>25 usuários</option>
+                  <option value={50}>50 usuários</option>
+                </select>
+
+                <label className="inline-flex items-center gap-1.5 text-zinc-300 font-mono cursor-pointer px-2 py-1 rounded-lg bg-[#111625] border border-[#24304d]">
+                  <input
+                    type="checkbox"
+                    checked={dryRunRespectSchedule}
+                    onChange={(e) => setDryRunRespectSchedule(e.target.checked)}
+                    className="accent-sky-400"
+                  />
+                  <span>Respeitar janela/fds</span>
+                </label>
+
+                <button
+                  type="button"
+                  disabled={isRunningBriefingDryRun}
+                  onClick={() => void handleRunBriefingDryRun()}
+                  className="px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+                >
+                  <Eye className="w-3.5 h-3.5 text-sky-300" />
+                  <span>{isRunningBriefingDryRun ? 'Simulando...' : 'Simular Geração (Dry-Run)'}</span>
+                </button>
+              </div>
+            </div>
+
+            {briefingDryRunError && (
+              <div className="p-2.5 rounded-lg bg-red-950/30 border border-red-800/50 text-xs text-red-200 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                <span>{briefingDryRunError}</span>
+              </div>
+            )}
+
+            {briefingDryRunResult && (
+              <div className="p-3 rounded-lg bg-[#111625] border border-[#24304d] space-y-2 text-[11px] font-mono tabular-nums">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-zinc-200">
+                  <span>
+                    Dry-Run <strong>{briefingDryRunResult.type}</strong> · {briefingDryRunResult.localDate || 'fuso local'} ·{' '}
+                    {briefingDryRunResult.stoppedByTimeBudget ? 'PARADO POR TIME BUDGET (45s)' : 'CONCLUÍDO'}
+                  </span>
+                  <span className="text-zinc-400">
+                    {briefingDryRunResult.durationMs ?? 0}ms · sendEmail: {briefingDryRunResult.sendEmail ? 'sim' : 'bloqueado (dryRun)'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-x-3 gap-y-1 text-zinc-300">
+                  <span>Elegíveis: {briefingDryRunResult.eligibleUsers ?? 0}</span>
+                  <span>Processados: {briefingDryRunResult.processed ?? 0}</span>
+                  <span className="text-emerald-300">Prontos: {briefingDryRunResult.ready ?? 0}</span>
+                  <span>Duplicatas: {briefingDryRunResult.skippedDuplicates ?? 0}</span>
+                  <span>Sem eventos: {briefingDryRunResult.skippedNoEvents ?? 0}</span>
+                  <span>Fora janela/desativado: {briefingDryRunResult.skippedDisabled ?? 0}</span>
+                  <span className="text-red-300">Falhas: {briefingDryRunResult.failed ?? 0}</span>
+                </div>
+              </div>
+            )}
+
+            {((snapshot.briefingsSummary.recentFailedBriefings?.length ?? 0) > 0 ||
+              (snapshot.resendSummary?.recentFailedDeliveries?.length ?? 0) > 0) && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11px] font-mono tabular-nums pt-1">
+                {(snapshot.briefingsSummary.recentFailedBriefings?.length ?? 0) > 0 && (
+                  <div className="p-2.5 rounded-lg bg-red-950/20 border border-red-900/40 space-y-1">
+                    <div className="text-red-300 font-bold">Falhas / Travados Recentes (Briefings)</div>
+                    {snapshot.briefingsSummary.recentFailedBriefings!.slice(0, 5).map((fb) => (
+                      <div key={fb.id} className="text-zinc-300 flex items-center justify-between gap-2">
+                        <span>{fb.type} · {fb.localDate || '--'}</span>
+                        <span className="text-red-300">{fb.status}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {(snapshot.resendSummary?.recentFailedDeliveries?.length ?? 0) > 0 && (
+                  <div className="p-2.5 rounded-lg bg-amber-950/20 border border-amber-900/40 space-y-1">
+                    <div className="text-amber-300 font-bold">Falhas / Retries Resend (Sem PII)</div>
+                    {snapshot.resendSummary!.recentFailedDeliveries!.slice(0, 5).map((fd, idx) => (
+                      <div key={`${fd.briefingId}_${idx}`} className="text-zinc-300 flex items-center justify-between gap-2">
+                        <span className="truncate">{fd.editionType} · HTTP {fd.lastHttpStatus ?? '--'} · {fd.attemptCount}x</span>
+                        <span className="text-amber-300 shrink-0">{fd.status}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* Central de Notificações & Notification Outbox (V2.5.1) */}
           <div className="p-4 rounded-xl bg-[#0a0e17] border border-[#182136] space-y-4">
@@ -914,7 +1061,9 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                   <span>Histórico de Execuções do Motor (Briefings)</span>
                 </h4>
                 <span className="text-[10px] font-mono text-zinc-500">
-                  Cron prod briefing: aguardando validação
+                  {snapshot.environment.externalSchedulerConfigured
+                    ? 'Agendador externo: ativo'
+                    : 'Agendador externo: aguardando secrets/vars'}
                 </span>
               </div>
 
@@ -931,7 +1080,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                     >
                       <div className="flex items-center justify-between gap-2 text-zinc-200">
                         <span>
-                          {log.type} · {log.mode} · {log.localDate}
+                          {log.type} · {log.mode} {log.dryRun ? '(dry-run)' : ''} · {log.localDate}
                         </span>
                         <span className="text-zinc-400">{log.durationMs}ms</span>
                       </div>
@@ -940,7 +1089,9 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                         <span>Ready: {log.ready}</span>
                         <span>Sent: {log.sent}</span>
                         <span>Dup: {log.skippedDuplicates}</span>
+                        <span>Desativado/Janela: {log.skippedDisabled ?? 0}</span>
                         <span>Falhas: {log.failed}</span>
+                        {log.stoppedByTimeBudget && <span className="text-amber-300">TIME BUDGET</span>}
                         {log.locked && <span className="text-amber-300">LOCKED</span>}
                       </div>
                       {log.error && (

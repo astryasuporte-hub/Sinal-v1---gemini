@@ -1,0 +1,104 @@
+name: FatosBR Briefing Scheduler (Multi-Timezone AUTO)
+
+on:
+  schedule:
+    # Executa a cada hora para respeitar horários individuais (morning_time / evening_time) em múltiplos fusos
+    - cron: '0 * * * *'
+  workflow_dispatch:
+    inputs:
+      type:
+        description: 'Edição do ciclo (AUTO, MORNING ou EVENING)'
+        required: true
+        default: 'AUTO'
+        type: choice
+        options:
+          - AUTO
+          - MORNING
+          - EVENING
+      dry_run:
+        description: 'Executar apenas simulação (dryRun=true) sem gravar nem enviar e-mails'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      send_email:
+        description: 'Permitir disparo de e-mails Resend quando dry_run=false'
+        required: true
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      max_users:
+        description: 'Limite máximo de usuários por execução'
+        required: false
+        default: '50'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fatosbr-briefing-scheduler
+  cancel-in-progress: false
+
+jobs:
+  run-briefing-cycle:
+    # Segurança: disparos automáticos ficam bloqueados até o proprietário definir
+    # vars.BRIEFING_SCHEDULER_ENABLED = 'true' e secrets.CRON_SECRET + secrets.FATOSBR_APP_URL no GitHub.
+    if: github.event_name == 'workflow_dispatch' || vars.BRIEFING_SCHEDULER_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Validar configuração de segredos
+        id: validate
+        env:
+          APP_URL: ${{ secrets.FATOSBR_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$APP_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "FATOSBR_APP_URL ou CRON_SECRET não configurado nos Secrets do repositório. Abortando com segurança (sem chamadas externas)."
+            exit 1
+          fi
+
+      - name: Acionar /api/notifications/generate-briefings
+        env:
+          APP_URL: ${{ secrets.FATOSBR_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          INPUT_TYPE: ${{ github.event.inputs.type || 'AUTO' }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          INPUT_SEND_EMAIL: ${{ github.event.inputs.send_email || 'true' }}
+          INPUT_MAX_USERS: ${{ github.event.inputs.max_users || '50' }}
+        run: |
+          set -euo pipefail
+          BASE_URL="${APP_URL%/}"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            EDITION_TYPE="AUTO"
+            DRY_RUN="false"
+            SEND_EMAIL="true"
+          else
+            EDITION_TYPE="$INPUT_TYPE"
+            DRY_RUN="$INPUT_DRY_RUN"
+            SEND_EMAIL="$INPUT_SEND_EMAIL"
+          fi
+
+          PAYLOAD=$(printf '{"type":"%s","respectSchedule":true,"dryRun":%s,"sendEmail":%s,"maxUsers":%s,"timeBudgetMs":42000}' \
+            "$EDITION_TYPE" "$DRY_RUN" "$SEND_EMAIL" "$INPUT_MAX_USERS")
+
+          HTTP_CODE=$(curl -sS -o /tmp/briefing-response.json -w "%{http_code}" \
+            -X POST "${BASE_URL}/api/notifications/generate-briefings" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+
+          echo "HTTP_CODE=${HTTP_CODE}"
+          cat /tmp/briefing-response.json
+          echo ""
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "Falha ao executar ciclo de briefings (HTTP ${HTTP_CODE})"
+            exit 1
+          fi

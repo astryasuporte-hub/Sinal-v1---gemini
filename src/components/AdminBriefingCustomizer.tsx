@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { Event } from '../types/sinal';
 import { useI18n } from '../i18n';
+import { resendService } from '../services/resendService';
 
 interface AdminBriefingCustomizerProps {
   events: Event[];
@@ -91,21 +92,12 @@ export const AdminBriefingCustomizer: React.FC<AdminBriefingCustomizerProps> = (
         sourceCountText: e.sourceCountText || `${e.sources?.length || 2} fontes verificadas`
       }));
 
-      const res = await fetch('/api/resend/preview', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          type,
-          customTitle: title,
-          customSubtitle: subtitle,
-          events: topEvents
-        })
+      const html = await resendService.getEditorialPreview(type, topEvents, {
+        customTitle: title,
+        customSubtitle: subtitle
       });
 
-      if (res.ok) {
-        const html = await res.text();
+      if (html) {
         setPreviewHtml(html);
       } else {
         onShowToast('Falha ao obter preview do briefing do servidor.');
@@ -145,24 +137,28 @@ export const AdminBriefingCustomizer: React.FC<AdminBriefingCustomizerProps> = (
     complained: 0
   });
   const [isLoadingWebhooks, setIsLoadingWebhooks] = useState(false);
+  const [webhookError, setWebhookError] = useState<string | null>(null);
   const [webhookFilter, setWebhookFilter] = useState<'all' | 'delivered' | 'opened' | 'clicked' | 'bounced'>('all');
 
-  // Buscar eventos de webhooks do endpoint /api/resend/webhook
+  // Buscar eventos de webhooks autenticados do endpoint /api/resend/webhook
   const fetchWebhooks = async () => {
     setIsLoadingWebhooks(true);
     try {
-      const res = await fetch('/api/resend/webhook');
+      const res = await resendService.getWebhookEvents();
       if (res.ok) {
-        const data = await res.json();
-        if (data.counts) {
-          setWebhookStats(data.counts);
-        }
-        if (Array.isArray(data.recentEvents)) {
-          setWebhookEvents(data.recentEvents);
-        }
+        setWebhookError(null);
+        setWebhookStats(res.counts);
+        setWebhookEvents(res.recentEvents as WebhookItem[]);
+      } else {
+        setWebhookError(
+          res.statusCode === 401 || res.statusCode === 403
+            ? 'Sessão administrativa exigida para consultar webhooks (HTTP 401).'
+            : res.error || 'Falha ao consultar /api/resend/webhook.'
+        );
       }
     } catch (err) {
       console.warn('Erro ao carregar webhooks de /api/resend/webhook:', err);
+      setWebhookError('Erro de conexão com /api/resend/webhook.');
     } finally {
       setIsLoadingWebhooks(false);
     }
@@ -174,25 +170,22 @@ export const AdminBriefingCustomizer: React.FC<AdminBriefingCustomizerProps> = (
     return () => clearInterval(interval);
   }, []);
 
-  // Simular evento de teste de webhook para validação visual
+  // Simular evento de teste de webhook com feedback real da proteção Svix/HMAC
   const handleSimulateWebhook = async (type: 'delivered' | 'opened' | 'clicked') => {
     try {
-      const testEmail = 'astryasuporte@gmail.com';
-      await fetch('/api/resend/webhook', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          type: `email.${type}`,
-          data: {
-            email_id: `em_test_${Date.now()}`,
-            to: [testEmail],
-            subject: customTitle || 'FatosBR • Briefing Executivo',
-            click: type === 'clicked' ? { link: 'https://app.fatosbr.com.br/?tab=briefings' } : undefined
-          }
-        })
+      const res = await resendService.simulateWebhookEvent(type, {
+        subject: customTitle || 'FatosBR • Briefing Executivo'
       });
-      fetchWebhooks();
-      onShowToast(`Simulação de webhook (${type}) registrada com sucesso!`);
+      if (res.success) {
+        await fetchWebhooks();
+        onShowToast(`Simulação de webhook (${type}) registrada com sucesso!`);
+      } else if (res.statusCode === 401 || res.statusCode === 503) {
+        onShowToast(
+          `Simulação bloqueada pela assinatura criptográfica Svix/HMAC do servidor (${res.message || 'HTTP ' + res.statusCode}).`
+        );
+      } else {
+        onShowToast(res.message || `Falha ao simular webhook (HTTP ${res.statusCode || 'erro'}).`);
+      }
     } catch {
       onShowToast('Erro ao simular webhook.');
     }
@@ -407,6 +400,14 @@ export const AdminBriefingCustomizer: React.FC<AdminBriefingCustomizerProps> = (
             </button>
           </div>
         </div>
+
+        {/* Aviso real de autenticação/estado do webhook */}
+        {webhookError && (
+          <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-800/40 text-xs text-amber-200 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>{webhookError}</span>
+          </div>
+        )}
 
         {/* Métricas Consolidadas de Webhooks */}
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">

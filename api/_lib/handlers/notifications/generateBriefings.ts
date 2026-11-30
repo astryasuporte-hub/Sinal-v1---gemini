@@ -4,25 +4,63 @@
  *
  * Protected Server-Side Endpoint: /api/notifications/generate-briefings
  *
- * Executa o ciclo real de geração de briefings (MORNING / EVENING) no servidor.
+ * Executa o ciclo real de geração de briefings (MORNING / EVENING / AUTO) no servidor,
+ * com suporte a dryRun, maxUsers, timeBudgetMs (guarda Hobby <= 45s) e rate limiting.
  * Protegido estritamente por CRON_SECRET, ADMIN_SECRET ou sessão administrativa Supabase (internal.user_roles).
  */
 
 import { sendJson, setCorsHeaders, readJsonBody } from '../../common.js';
 import { verifyAdminRequest } from '../../adminAuth.js';
 import { safeCompare } from '../../crypto.js';
+import { isPostgresConfigured } from '../../postgres.js';
+import { enforceRateLimit, hasTestRateLimiterStore } from '../../rateLimiter.js';
 import {
   briefingEngine,
+  BriefingBatchType,
   BriefingEditionType,
   DEFAULT_BRIEFING_TIMEZONE,
   getZonedDateParts,
 } from '../../briefingEngine.js';
 
-function normalizeEditionType(raw: any): BriefingEditionType | null {
+interface GenerateBriefingsTestDeps {
+  verifyAdminRequest: typeof verifyAdminRequest;
+  enforceRateLimit: typeof enforceRateLimit;
+}
+
+let testHandlerDeps: Partial<GenerateBriefingsTestDeps> | null = null;
+
+export function setGenerateBriefingsTestDeps(
+  deps: Partial<GenerateBriefingsTestDeps> | null
+): void {
+  testHandlerDeps = deps;
+}
+
+function normalizeEditionOrAuto(raw: any): BriefingBatchType | null {
   const upper = String(raw || '').trim().toUpperCase();
   if (upper === 'MORNING' || upper === 'MANHA') return 'MORNING';
   if (upper === 'EVENING' || upper === 'NOITE') return 'EVENING';
+  if (upper === 'AUTO') return 'AUTO';
   return null;
+}
+
+function parseBoolFlag(raw: unknown, defaultValue: boolean): boolean {
+  if (raw === undefined || raw === null || raw === '') return defaultValue;
+  if (typeof raw === 'boolean') return raw;
+  const s = String(raw).trim().toLowerCase();
+  if (s === 'true' || s === '1' || s === 'yes') return true;
+  if (s === 'false' || s === '0' || s === 'no') return false;
+  return defaultValue;
+}
+
+function parseBoundedInt(
+  raw: unknown,
+  min: number,
+  max: number
+): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return undefined;
+  return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
 async function isAuthorizedTrigger(req: any): Promise<boolean> {
@@ -38,7 +76,8 @@ async function isAuthorizedTrigger(req: any): Promise<boolean> {
     return true;
   }
 
-  return verifyAdminRequest(req);
+  const verifyFn = testHandlerDeps?.verifyAdminRequest || verifyAdminRequest;
+  return verifyFn(req);
 }
 
 export default async function handler(req: any, res: any) {
@@ -56,6 +95,18 @@ export default async function handler(req: any, res: any) {
       error: 'METHOD_NOT_ALLOWED',
       message: 'Método não permitido. Utilize POST ou GET autenticado.',
     });
+  }
+
+  const shouldEnforceRateLimit =
+    Boolean(testHandlerDeps?.enforceRateLimit) ||
+    hasTestRateLimiterStore() ||
+    isPostgresConfigured() ||
+    Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
+
+  if (shouldEnforceRateLimit) {
+    const rateLimitFn = testHandlerDeps?.enforceRateLimit || enforceRateLimit;
+    const allowed = await rateLimitFn(req, res, 'admin', 'generate-briefings');
+    if (!allowed) return;
   }
 
   const authorized = await isAuthorizedTrigger(req);
@@ -86,33 +137,49 @@ export default async function handler(req: any, res: any) {
     }
 
     const defaultBrParts = getZonedDateParts(referenceDate, DEFAULT_BRIEFING_TIMEZONE);
-    const requestedType =
-      normalizeEditionType(body?.type ?? urlObj.searchParams.get('type')) ||
-      (defaultBrParts.hour >= 17 ? 'EVENING' : 'MORNING');
+    const inferredEdition: BriefingEditionType = defaultBrParts.hour >= 17 ? 'EVENING' : 'MORNING';
+    const explicitType = normalizeEditionOrAuto(body?.type ?? urlObj.searchParams.get('type'));
+    const requestedType: BriefingBatchType = explicitType || inferredEdition;
 
-    const sendEmail = Boolean(
-      body?.sendEmail === true || urlObj.searchParams.get('sendEmail') === 'true'
+    const dryRun = parseBoolFlag(body?.dryRun ?? urlObj.searchParams.get('dryRun'), false);
+    const sendEmail = dryRun
+      ? false
+      : parseBoolFlag(body?.sendEmail ?? urlObj.searchParams.get('sendEmail'), false);
+    const respectScheduleWindow = parseBoolFlag(
+      body?.respectSchedule ?? urlObj.searchParams.get('respectSchedule'),
+      false
     );
-    const respectScheduleWindow = Boolean(
-      body?.respectSchedule === true || urlObj.searchParams.get('respectSchedule') === 'true'
+    const maxUsers = parseBoundedInt(
+      body?.maxUsers ?? urlObj.searchParams.get('maxUsers'),
+      1,
+      500
     );
+    const timeBudgetMs = parseBoundedInt(
+      body?.timeBudgetMs ?? urlObj.searchParams.get('timeBudgetMs'),
+      2000,
+      45000
+    );
+
     const targetUserId = body?.userId ? String(body.userId).trim() : '';
     const briefingEmail = body?.briefingEmail ? String(body.briefingEmail).trim() : undefined;
 
     if (targetUserId) {
+      const singleType: BriefingEditionType =
+        requestedType === 'AUTO' ? inferredEdition : requestedType;
       const startedMs = Date.now();
       const startedAt = new Date(startedMs).toISOString();
       const result = await briefingEngine.generateForUser({
         userId: targetUserId,
-        type: requestedType,
+        type: singleType,
         briefingEmail,
         sendEmail,
+        dryRun,
         referenceDate,
       });
 
       briefingEngine.recordRunLog({
         mode: 'SINGLE_USER',
-        type: requestedType,
+        type: singleType,
         localDate: result.localDate || defaultBrParts.localDate,
         startedAt,
         finishedAt: new Date().toISOString(),
@@ -122,10 +189,12 @@ export default async function handler(req: any, res: any) {
         sent: result.status === 'SENT' ? 1 : 0,
         skippedDuplicates: result.status === 'SKIPPED_DUPLICATE' ? 1 : 0,
         skippedNoEvents: result.status === 'SKIPPED_NO_EVENTS' ? 1 : 0,
+        skippedDisabled: result.status === 'SKIPPED_DISABLED' ? 1 : 0,
         failed: result.status === 'FAILED' ? 1 : 0,
         locked: false,
         sendEmail,
         respectScheduleWindow,
+        dryRun,
         error: result.error || result.emailError,
       });
 
@@ -133,7 +202,9 @@ export default async function handler(req: any, res: any) {
       return sendJson(res, statusCode, {
         success: result.status !== 'FAILED',
         mode: 'SINGLE_USER',
-        type: requestedType,
+        type: singleType,
+        dryRun,
+        sendEmail,
         result,
       });
     }
@@ -141,8 +212,11 @@ export default async function handler(req: any, res: any) {
     const cycleSummary = await briefingEngine.runGenerationCycle({
       type: requestedType,
       sendEmail,
+      dryRun,
       referenceDate,
       respectScheduleWindow,
+      maxUsers,
+      timeBudgetMs,
     });
 
     if (cycleSummary.locked) {
@@ -152,6 +226,7 @@ export default async function handler(req: any, res: any) {
         message: 'Já existe um ciclo de geração em execução para esta edição e data.',
         mode: 'BATCH_CYCLE',
         type: requestedType,
+        dryRun,
         lockKey: cycleSummary.lockKey,
       });
     }
@@ -160,6 +235,7 @@ export default async function handler(req: any, res: any) {
       success: true,
       mode: 'BATCH_CYCLE',
       type: requestedType,
+      dryRun,
       sendEmail,
       respectScheduleWindow,
       ...cycleSummary,

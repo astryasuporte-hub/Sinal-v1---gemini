@@ -2,15 +2,15 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * FatosBR — Motor Server-side de Geração e Entrega de Briefings (V2.3.2)
+ * FatosBR — Motor Server-side de Geração e Entrega de Briefings (V2.5.2)
  *
  * Separa rigorosamente as 7 etapas operacionais:
- * 1. Seleção de acontecimentos reais persistidos (priorizando interesses seguidos)
- * 2. Criação do registro de Briefing (type: 'MORNING' | 'EVENING', local_date, period_start, period_end, status: 'GENERATING')
- * 3. Persistência ordenada em public.briefing_items (position + section restrito ao enum canônico do PostgreSQL)
- * 4. Atualização de status para 'READY' (ou 'FAILED' se não houver eventos reais)
- * 5. Criação idempotente de notificação BRIEFING_READY
- * 6. Disparo de e-mail via Resend apenas quando habilitado e operacional
+ * 1. Seleção editorial personalizada de acontecimentos reais persistidos (nunca inventa notícias)
+ * 2. Criação/recuperação do slot de Briefing (type: 'MORNING' | 'EVENING', local_date, period_start, period_end, status: 'GENERATING')
+ * 3. Persistência ordenada em public.briefing_items + verificação explícita de contagem (> 0)
+ * 4. Atualização de status para 'READY' (ou 'FAILED' em caso de falha)
+ * 5. Criação idempotente de notificação BRIEFING_READY (quando canal in-app habilitado)
+ * 6. Renderização editorial via templateEngine (sem placeholders) e disparo via Resend quando habilitado
  * 7. Registro de 'SENT' e sent_at somente após confirmação real do provedor
  */
 
@@ -18,6 +18,7 @@ import { getServerSupabase } from './db.js';
 import { getServerKeys } from './common.js';
 import { notificationEngine } from './notificationEngine.js';
 import { executeSql, getPostgresPool, isPostgresConfigured } from './postgres.js';
+import { evaluateSubscriptionEligibility } from './payments/SubscriptionEligibility.js';
 import {
   acquireDistributedLeaseLock,
   DistributedLockDeps,
@@ -28,8 +29,13 @@ import {
   getResendFromEmail,
   sendResendEmailWithRetry,
 } from './resendClient.js';
+import {
+  buildEditorialBriefingHtml,
+  type BriefingEmailEvent,
+} from '../../src/server/templateEngine.js';
 
 export type BriefingEditionType = 'MORNING' | 'EVENING';
+export type BriefingBatchType = BriefingEditionType | 'AUTO';
 
 export const ALLOWED_BRIEFING_SECTIONS = [
   'TOP_STORIES',
@@ -43,6 +49,7 @@ export type BriefingItemSection = (typeof ALLOWED_BRIEFING_SECTIONS)[number];
 export const DEFAULT_BRIEFING_TIMEZONE = 'America/Sao_Paulo';
 export const DEFAULT_MORNING_TIME = '07:00';
 export const DEFAULT_EVENING_TIME = '20:00';
+export const MAX_BRIEFING_TIME_BUDGET_MS = 45_000;
 
 export interface BriefingEventCandidate {
   id: string;
@@ -51,6 +58,14 @@ export interface BriefingEventCandidate {
   why_it_matters?: string;
   relevance_score: number;
   published_at: string;
+  updated_at?: string;
+  status?: string;
+  category?: string;
+  image_url?: string;
+  article_count?: number;
+  topicIds?: string[];
+  topicNames?: string[];
+  sourceNames?: string[];
   isFollowedMatch?: boolean;
 }
 
@@ -62,6 +77,10 @@ export interface PrefetchedBriefingEventPool {
   eaRows: Array<{ event_id: string; article_id: string }>;
   articleSourceById: Map<string, string>;
   esRows: Array<{ event_id: string; source_id: string }>;
+  topicNameById: Map<string, string>;
+  sourceNameById: Map<string, string>;
+  eventTopicIdsMap: Map<string, string[]>;
+  eventSourceNamesMap: Map<string, string[]>;
 }
 
 export interface EligibleBriefingUser {
@@ -69,10 +88,13 @@ export interface EligibleBriefingUser {
   email: string | null;
   morningEnabled: boolean;
   eveningEnabled: boolean;
+  inAppEnabled: boolean;
   weekendEdition: boolean;
   timezone: string;
   morningTime: string;
   eveningTime: string;
+  accessAllowed?: boolean;
+  accessReason?: string;
 }
 
 export interface GenerateBriefingResult {
@@ -85,14 +107,24 @@ export interface GenerateBriefingResult {
     | 'SKIPPED_DUPLICATE'
     | 'SKIPPED_NO_EVENTS'
     | 'SKIPPED_DISABLED';
+  dryRun?: boolean;
   briefingId?: string;
   localDate?: string;
   periodStart?: string;
   periodEnd?: string;
   eventsCount: number;
+  itemsVerifiedCount?: number;
+  selectedEvents?: BriefingEventCandidate[];
+  htmlLength?: number;
   notificationCreated?: boolean;
   emailSent?: boolean;
-  emailSkippedReason?: 'DISABLED_OR_NO_EMAIL' | 'OPTED_OUT' | 'ALREADY_SENT' | 'RESEND_UNCONFIGURED';
+  emailSkippedReason?:
+    | 'DISABLED_OR_NO_EMAIL'
+    | 'OPTED_OUT'
+    | 'ALREADY_SENT'
+    | 'RESEND_UNCONFIGURED'
+    | 'DRY_RUN';
+  accessBlockedReason?: string;
   emailError?: string;
   providerMessageId?: string;
   deliveryStatus?: string;
@@ -104,7 +136,7 @@ export interface GenerateBriefingResult {
 export interface BriefingRunLogEntry {
   runId: string;
   mode: 'BATCH_CYCLE' | 'SINGLE_USER';
-  type: BriefingEditionType;
+  type: BriefingBatchType;
   localDate: string;
   startedAt: string;
   finishedAt: string;
@@ -114,10 +146,14 @@ export interface BriefingRunLogEntry {
   sent: number;
   skippedDuplicates: number;
   skippedNoEvents: number;
+  skippedDisabled?: number;
   failed: number;
   locked: boolean;
   sendEmail: boolean;
   respectScheduleWindow: boolean;
+  dryRun?: boolean;
+  stoppedByTimeBudget?: boolean;
+  maxUsers?: number;
   error?: string;
 }
 
@@ -165,6 +201,16 @@ const MAX_RUN_LOGS = 50;
 const STALE_GENERATING_MS = 15 * 60 * 1000;
 const BRIEFING_LOCK_TTL_MS = 5 * 60 * 1000;
 
+const BLOCKED_ACCOUNT_STATUSES = new Set([
+  'SUSPENDED',
+  'BLOCKED',
+  'BANNED',
+  'DISABLED',
+  'DELETED',
+  'REVOKED',
+  'INACTIVE',
+]);
+
 function sanitizeRunErrorMessage(raw: unknown): string {
   const msg = String(raw || '').trim();
   if (!msg) return '';
@@ -181,6 +227,389 @@ function getLockDepsFromEngine(): Partial<DistributedLockDeps> {
     isPostgresConfigured: d.isPostgresConfigured,
     getServerSupabase: d.getServerSupabase,
   };
+}
+
+function chunkArray<T>(items: T[], chunkSize = 100): T[][] {
+  if (items.length <= chunkSize) return items.length ? [items] : [];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+function isMissingColumnError(err: any): boolean {
+  const msg = String(err?.message || '').toLowerCase();
+  const code = String(err?.code || '');
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    (msg.includes('column') && msg.includes('does not exist')) ||
+    msg.includes('schema cache')
+  );
+}
+
+function isMissingRelationError(err: any): boolean {
+  const msg = String(err?.message || '').toLowerCase();
+  const code = String(err?.code || '');
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    (msg.includes('relation') && msg.includes('does not exist')) ||
+    msg.includes('could not find the table')
+  );
+}
+
+function checkAccountControlMarkers(row: any, nowMs: number): string | null {
+  if (!row || typeof row !== 'object') return null;
+
+  if (row.deleted_at) return 'ACCOUNT_DELETED';
+  if (row.is_active === false) return 'ACCOUNT_INACTIVE';
+  if (row.is_suspended === true || row.suspended === true) return 'ACCOUNT_SUSPENDED';
+  if (row.is_blocked === true || row.access_blocked === true || row.blocked === true) {
+    return 'ACCOUNT_BLOCKED';
+  }
+
+  const rawStatus = String(row.account_status || row.status || '').trim().toUpperCase();
+  if (rawStatus && BLOCKED_ACCOUNT_STATUSES.has(rawStatus)) {
+    return `ACCOUNT_${rawStatus}`;
+  }
+
+  if (row.notifications_paused_until) {
+    const pausedUntilMs = Date.parse(String(row.notifications_paused_until));
+    if (Number.isFinite(pausedUntilMs) && pausedUntilMs > nowMs) {
+      return 'NOTIFICATIONS_PAUSED';
+    }
+  }
+
+  const controls =
+    row.account_controls && typeof row.account_controls === 'object' ? row.account_controls : null;
+  if (controls) {
+    if (controls.deleted === true || controls.deletedAt) return 'ACCOUNT_DELETED';
+    if (controls.suspended === true || controls.isSuspended === true) return 'ACCOUNT_SUSPENDED';
+    if (
+      controls.blocked === true ||
+      controls.isBlocked === true ||
+      controls.accessBlocked === true ||
+      controls.notificationsBlocked === true ||
+      controls.briefingsBlocked === true
+    ) {
+      return 'ACCOUNT_CONTROLS_BLOCKED';
+    }
+    if (controls.pausedUntil || controls.notifications_paused_until) {
+      const pausedMs = Date.parse(String(controls.pausedUntil || controls.notifications_paused_until));
+      if (Number.isFinite(pausedMs) && pausedMs > nowMs) {
+        return 'NOTIFICATIONS_PAUSED';
+      }
+    }
+    const ctrlStatus = String(controls.status || '').trim().toUpperCase();
+    if (ctrlStatus && BLOCKED_ACCOUNT_STATUSES.has(ctrlStatus)) {
+      return `ACCOUNT_CONTROLS_${ctrlStatus}`;
+    }
+  }
+
+  const ns =
+    row.notification_settings && typeof row.notification_settings === 'object'
+      ? row.notification_settings
+      : null;
+  if (ns) {
+    if (ns.accountBlocked === true || ns.suspended === true) {
+      return 'ACCOUNT_SETTINGS_BLOCKED';
+    }
+    if (ns.pausedUntil || ns.notifications_paused_until) {
+      const pausedMs = Date.parse(String(ns.pausedUntil || ns.notifications_paused_until));
+      if (Number.isFinite(pausedMs) && pausedMs > nowMs) {
+        return 'NOTIFICATIONS_PAUSED';
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Avalia políticas reais de elegibilidade/acesso da conta para briefings (mesma paridade do NotificationEngine):
+ * 1. account_controls / notifications_paused_until / bloqueios em user_settings.
+ * 2. public.profiles (deleted_at, is_active, suspensão/bloqueio).
+ * 3. public.subscriptions + trial (SubscriptionEligibility), isentando admins de internal.user_roles.
+ * Opera fail-closed em erros inesperados ao consultar profiles ou subscriptions.
+ */
+async function evaluateBriefingUsersAccess(
+  userIds: string[],
+  rawSettingsByUser: Map<string, any>,
+  nowMs = Date.now()
+): Promise<{
+  decisions: Map<string, { allowed: boolean; reason?: string; isAdmin?: boolean }>;
+  error?: string;
+}> {
+  const decisions = new Map<string, { allowed: boolean; reason?: string; isAdmin?: boolean }>();
+  if (userIds.length === 0) return { decisions };
+
+  const { executeSql: runSql, isPostgresConfigured: pgConfigured, getServerSupabase: getSb } = getDeps();
+  const supabase = getSb() as any;
+
+  // 1. Admins confirmados em internal.user_roles (isentos apenas da checagem de assinatura paga/trial)
+  const adminUsers = new Set<string>();
+  if (pgConfigured()) {
+    try {
+      const roleRes = await runSql(
+        `SELECT user_id::text AS user_id
+           FROM internal.user_roles
+          WHERE user_id::text = ANY($1::text[])
+            AND LOWER(role) IN ('admin', 'super_admin')`,
+        [userIds]
+      );
+      for (const r of roleRes.rows || []) {
+        if (r?.user_id) adminUsers.add(String(r.user_id));
+      }
+    } catch (err: any) {
+      if (!isMissingRelationError(err) && !isMissingColumnError(err)) {
+        console.warn('[BriefingEngine] Aviso ao consultar internal.user_roles:', err?.message);
+      }
+    }
+  } else if (typeof supabase?.schema === 'function') {
+    try {
+      for (const chunk of chunkArray(userIds, 100)) {
+        const { data: roleRows } = await supabase
+          .schema('internal')
+          .from('user_roles')
+          .select('user_id, role')
+          .in('user_id', chunk)
+          .in('role', ['admin', 'super_admin']);
+        for (const r of roleRows || []) {
+          if (r?.user_id) adminUsers.add(String(r.user_id));
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Consulta public.profiles
+  const profileByUser = new Map<string, any>();
+  let profilesError: string | null = null;
+  if (pgConfigured()) {
+    try {
+      const profRes = await runSql(
+        `SELECT * FROM public.profiles WHERE user_id::text = ANY($1::text[]) OR id::text = ANY($1::text[])`,
+        [userIds]
+      );
+      for (const r of profRes.rows || []) {
+        const uid = String(r.user_id || r.id || '');
+        if (uid) profileByUser.set(uid, r);
+      }
+    } catch (err: any) {
+      if (isMissingColumnError(err)) {
+        try {
+          const profByIdRes = await runSql(
+            `SELECT * FROM public.profiles WHERE id::text = ANY($1::text[])`,
+            [userIds]
+          );
+          for (const r of profByIdRes.rows || []) {
+            if (r?.id) profileByUser.set(String(r.id), r);
+          }
+        } catch (err2: any) {
+          if (!isMissingRelationError(err2)) {
+            profilesError = err2?.message || 'Erro ao consultar public.profiles';
+          }
+        }
+      } else if (!isMissingRelationError(err)) {
+        profilesError = err?.message || 'Erro ao consultar public.profiles';
+      }
+    }
+  } else {
+    try {
+      for (const chunk of chunkArray(userIds, 100)) {
+        let { data: profRows, error: profErr } = await supabase
+          .from('profiles')
+          .select('*')
+          .in('user_id', chunk);
+
+        if (profErr && isMissingColumnError(profErr)) {
+          const retry = await supabase.from('profiles').select('*').in('id', chunk);
+          profRows = retry.data;
+          profErr = retry.error;
+        }
+
+        if (profErr) {
+          if (!isMissingRelationError(profErr)) {
+            profilesError = profErr.message || 'Erro ao consultar public.profiles';
+          }
+          break;
+        } else {
+          for (const r of profRows || []) {
+            const uid = String(r?.user_id || r?.id || '');
+            if (uid) profileByUser.set(uid, r);
+          }
+        }
+      }
+    } catch (err: any) {
+      profilesError = err?.message || 'Exceção ao consultar public.profiles';
+    }
+  }
+
+  if (profilesError) {
+    return { decisions, error: profilesError };
+  }
+
+  // 3. Consulta public.subscriptions + auth.users.created_at
+  let subscriptionsTableAvailable = false;
+  const subByUser = new Map<string, any>();
+  let subError: string | null = null;
+
+  if (pgConfigured()) {
+    try {
+      const regRes = await runSql(`SELECT to_regclass('public.subscriptions') IS NOT NULL AS exists_flag`);
+      subscriptionsTableAvailable = Boolean(regRes.rows?.[0]?.exists_flag);
+      if (subscriptionsTableAvailable) {
+        const subRes = await runSql(
+          `SELECT * FROM public.subscriptions
+            WHERE user_id::text = ANY($1::text[])
+            ORDER BY updated_at DESC NULLS LAST, created_at DESC`,
+          [userIds]
+        );
+        for (const row of subRes.rows || []) {
+          const uid = row?.user_id ? String(row.user_id) : '';
+          if (uid && !subByUser.has(uid)) {
+            subByUser.set(uid, row);
+          }
+        }
+      }
+    } catch (err: any) {
+      if (!isMissingRelationError(err)) {
+        subError = err?.message || 'Erro ao consultar public.subscriptions';
+      }
+    }
+  } else {
+    try {
+      const allSubRows: any[] = [];
+      for (const chunk of chunkArray(userIds, 100)) {
+        let subQuery = supabase.from('subscriptions').select('*').in('user_id', chunk);
+        if (typeof subQuery?.order === 'function') {
+          subQuery = subQuery.order('updated_at', { ascending: false });
+        }
+        const { data: subRows, error: sErr } = await subQuery;
+        if (sErr) {
+          if (!isMissingRelationError(sErr)) {
+            subError = sErr.message || 'Erro ao consultar public.subscriptions';
+          }
+          break;
+        }
+        if (Array.isArray(subRows)) {
+          allSubRows.push(...subRows);
+        }
+      }
+      if (!subError) {
+        subscriptionsTableAvailable = allSubRows.length > 0 || profileByUser.size > 0;
+        const sorted = [...allSubRows].sort(
+          (a: any, b: any) =>
+            Date.parse(b?.updated_at || b?.created_at || 0) -
+            Date.parse(a?.updated_at || a?.created_at || 0)
+        );
+        for (const row of sorted) {
+          const uid = row?.user_id ? String(row.user_id) : '';
+          if (uid && !subByUser.has(uid)) {
+            subByUser.set(uid, row);
+          }
+        }
+      }
+    } catch (err: any) {
+      subError = err?.message || 'Exceção ao consultar public.subscriptions';
+    }
+  }
+
+  if (subError) {
+    return { decisions, error: subError };
+  }
+
+  const authCreatedAtByUser = new Map<string, string>();
+  if (subscriptionsTableAvailable) {
+    const usersWithoutSub = userIds.filter((uid) => !subByUser.has(uid));
+    if (usersWithoutSub.length > 0) {
+      if (pgConfigured()) {
+        try {
+          const authRes = await runSql(
+            `SELECT id::text AS id, created_at FROM auth.users WHERE id::text = ANY($1::text[])`,
+            [usersWithoutSub]
+          );
+          for (const r of authRes.rows || []) {
+            if (r?.id && r?.created_at) {
+              authCreatedAtByUser.set(String(r.id), new Date(r.created_at).toISOString());
+            }
+          }
+        } catch {}
+      } else if (typeof supabase?.auth?.admin?.getUserById === 'function') {
+        for (const uid of usersWithoutSub) {
+          if (profileByUser.get(uid)?.created_at) continue;
+          try {
+            const authUserRes = await supabase.auth.admin.getUserById(uid);
+            const createdAt = authUserRes?.data?.user?.created_at;
+            if (createdAt) {
+              authCreatedAtByUser.set(uid, new Date(createdAt).toISOString());
+            }
+          } catch {}
+        }
+      }
+    }
+  }
+
+  for (const uid of userIds) {
+    const settingsRow = rawSettingsByUser.get(uid);
+    const settingsDeny = checkAccountControlMarkers(settingsRow, nowMs);
+    if (settingsDeny) {
+      decisions.set(uid, { allowed: false, reason: settingsDeny });
+      continue;
+    }
+
+    const profileRow = profileByUser.get(uid);
+    const profileDeny = checkAccountControlMarkers(profileRow, nowMs);
+    if (profileDeny) {
+      decisions.set(uid, { allowed: false, reason: profileDeny });
+      continue;
+    }
+
+    if (adminUsers.has(uid)) {
+      decisions.set(uid, { allowed: true, isAdmin: true });
+      continue;
+    }
+
+    if (subscriptionsTableAvailable) {
+      const subRow = subByUser.get(uid) || null;
+      const createdAtAnchor =
+        authCreatedAtByUser.get(uid) ||
+        (profileRow?.created_at ? new Date(profileRow.created_at).toISOString() : null);
+
+      if (subRow) {
+        const evaluation = evaluateSubscriptionEligibility({
+          row: subRow,
+          userCreatedAt: createdAtAnchor,
+          nowMs,
+        });
+        if (!evaluation.hasProAccess) {
+          decisions.set(uid, {
+            allowed: false,
+            reason: `SUBSCRIPTION_${evaluation.canonicalStatus}`,
+          });
+          continue;
+        }
+      } else if (createdAtAnchor) {
+        const evaluation = evaluateSubscriptionEligibility({
+          row: null,
+          userCreatedAt: createdAtAnchor,
+          nowMs,
+        });
+        if (!evaluation.hasProAccess) {
+          decisions.set(uid, {
+            allowed: false,
+            reason: `SUBSCRIPTION_${evaluation.canonicalStatus}`,
+          });
+          continue;
+        }
+      }
+    }
+
+    decisions.set(uid, { allowed: true });
+  }
+
+  return { decisions };
 }
 
 async function getDeliveryRecord(
@@ -273,14 +702,21 @@ async function persistDeliveryRecord(params: {
 
 async function persistJobRunToStore(entry: BriefingRunLogEntry): Promise<void> {
   const d = getDeps();
+  const fallbackEdition: BriefingEditionType =
+    entry.type === 'EVENING' || entry.type === 'MORNING'
+      ? entry.type
+      : getZonedDateParts(new Date(entry.startedAt || Date.now()), DEFAULT_BRIEFING_TIMEZONE).hour >= 17
+        ? 'EVENING'
+        : 'MORNING';
+
   if (d.isPostgresConfigured()) {
-    try {
-      await d.executeSql(
+    const execRunSql = (editionVal: string) =>
+      d.executeSql(
         `SELECT public.record_briefing_job_run($1,$2,$3,$4::date,$5::timestamptz,$6::timestamptz,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
         [
           entry.runId,
           entry.mode,
-          entry.type,
+          editionVal,
           entry.localDate,
           entry.startedAt,
           entry.finishedAt,
@@ -297,56 +733,54 @@ async function persistJobRunToStore(entry: BriefingRunLogEntry): Promise<void> {
           entry.error || null,
         ]
       );
+
+    try {
+      await execRunSql(entry.type);
       return;
-    } catch {}
+    } catch (err: any) {
+      if (entry.type === 'AUTO' && (err?.code === '23514' || String(err?.message || '').includes('edition_type'))) {
+        try {
+          await execRunSql(fallbackEdition);
+          return;
+        } catch {}
+      }
+    }
   }
 
   try {
     const sb = d.getServerSupabase() as any;
     if (sb && typeof sb.rpc === 'function') {
-      await sb.rpc('record_briefing_job_run', {
-        p_run_id: entry.runId,
-        p_mode: entry.mode,
-        p_edition_type: entry.type,
-        p_local_date: entry.localDate,
-        p_started_at: entry.startedAt,
-        p_finished_at: entry.finishedAt,
-        p_duration_ms: entry.durationMs,
-        p_eligible_users: entry.eligibleUsers,
-        p_ready_count: entry.ready,
-        p_sent_count: entry.sent,
-        p_skipped_duplicates: entry.skippedDuplicates,
-        p_skipped_no_events: entry.skippedNoEvents,
-        p_failed_count: entry.failed,
-        p_locked: entry.locked,
-        p_send_email: entry.sendEmail,
-        p_respect_schedule: entry.respectScheduleWindow,
-        p_error_message: entry.error || null,
-      });
+      const execRpc = (editionVal: string) =>
+        sb.rpc('record_briefing_job_run', {
+          p_run_id: entry.runId,
+          p_mode: entry.mode,
+          p_edition_type: editionVal,
+          p_local_date: entry.localDate,
+          p_started_at: entry.startedAt,
+          p_finished_at: entry.finishedAt,
+          p_duration_ms: entry.durationMs,
+          p_eligible_users: entry.eligibleUsers,
+          p_ready_count: entry.ready,
+          p_sent_count: entry.sent,
+          p_skipped_duplicates: entry.skippedDuplicates,
+          p_skipped_no_events: entry.skippedNoEvents,
+          p_failed_count: entry.failed,
+          p_locked: entry.locked,
+          p_send_email: entry.sendEmail,
+          p_respect_schedule: entry.respectScheduleWindow,
+          p_error_message: entry.error || null,
+        });
+
+      const rpcRes = await execRpc(entry.type);
+      if (
+        rpcRes?.error &&
+        entry.type === 'AUTO' &&
+        (rpcRes.error.code === '23514' || String(rpcRes.error.message || '').includes('edition_type'))
+      ) {
+        await execRpc(fallbackEdition);
+      }
     }
   } catch {}
-}
-
-function isMissingColumnError(err: any): boolean {
-  const msg = String(err?.message || '').toLowerCase();
-  const code = String(err?.code || '');
-  return (
-    code === '42703' ||
-    code === 'PGRST204' ||
-    (msg.includes('column') && msg.includes('does not exist')) ||
-    msg.includes('schema cache')
-  );
-}
-
-function isMissingRelationError(err: any): boolean {
-  const msg = String(err?.message || '').toLowerCase();
-  const code = String(err?.code || '');
-  return (
-    code === '42P01' ||
-    code === 'PGRST205' ||
-    (msg.includes('relation') && msg.includes('does not exist')) ||
-    msg.includes('could not find the table')
-  );
 }
 
 export function resolveTimezone(rawTimezone?: string | null): string {
@@ -604,7 +1038,8 @@ export function classifyBriefingItemSection(
   if (ev.isFollowedMatch || index < 2) {
     return 'TOP_STORIES';
   }
-  if (ev.relevance_score >= 85 && index < 4) {
+  const normalizedStatus = String(ev.status || '').trim().toUpperCase();
+  if (normalizedStatus === 'DEVELOPING' || (ev.relevance_score >= 85 && index < 4)) {
     return 'DEVELOPING';
   }
   if (index === total - 1 && total >= 4) {
@@ -613,58 +1048,60 @@ export function classifyBriefingItemSection(
   return 'UPDATES';
 }
 
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+const SECTION_LABEL_PT: Record<BriefingItemSection, string> = {
+  TOP_STORIES: 'Principais fatos',
+  UPDATES: 'Atualizações',
+  DEVELOPING: 'Em andamento',
+  WATCH_NEXT: 'Para acompanhar',
+};
+
+function formatRelativeTimePt(publishedAt: string, refDate: Date): string {
+  const ts = Date.parse(String(publishedAt || ''));
+  if (!Number.isFinite(ts)) return 'Recente';
+  const diffMinutes = Math.max(1, Math.round((refDate.getTime() - ts) / 60_000));
+  if (diffMinutes < 60) return `${diffMinutes}m atrás`;
+  const diffHours = Math.round(diffMinutes / 60);
+  if (diffHours < 24) return `${diffHours}h atrás`;
+  const diffDays = Math.round(diffHours / 24);
+  return `${diffDays}d atrás`;
 }
 
-function renderBriefingEmailHtml(params: {
-  title: string;
-  description: string;
-  type: BriefingEditionType;
-  events: BriefingEventCandidate[];
-}): string {
-  const badge = params.type === 'EVENING' ? 'EDIÇÃO NOTURNA' : 'EDIÇÃO MATINAL';
-  const appBaseUrl = String(process.env.APP_URL || 'https://app.fatosbr.com.br').replace(/\/+$/, '');
-  const itemsHtml = params.events
-    .map(
-      (ev, idx) => `
-      <tr>
-        <td style="padding:16px 0;border-bottom:1px solid #22242a;">
-          <div style="font-size:11px;color:#9ca3af;font-family:monospace;margin-bottom:4px;">#${idx + 1} · RELEVÂNCIA ${Number(ev.relevance_score || 0)}${ev.isFollowedMatch ? ' · DO SEU INTERESSE' : ''}</div>
-          <div style="font-size:16px;font-weight:700;color:#ffffff;margin-bottom:6px;">
-            <a href="${escapeHtml(`${appBaseUrl}/?event=${encodeURIComponent(ev.id)}`)}" style="color:#ffffff;text-decoration:none;">${escapeHtml(ev.title)}</a>
-          </div>
-          <div style="font-size:13px;line-height:1.5;color:#d4d4d8;">${escapeHtml(ev.summary || '')}</div>
-          ${ev.why_it_matters ? `<div style="font-size:12px;line-height:1.45;color:#a1a1aa;margin-top:6px;"><strong>Por que importa:</strong> ${escapeHtml(ev.why_it_matters)}</div>` : ''}
-        </td>
-      </tr>`
-    )
-    .join('');
+function normalizeTitleTokens(rawTitle: string): Set<string> {
+  const normalized = rawTitle
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const stopwords = new Set([
+    'a', 'o', 'as', 'os', 'de', 'do', 'da', 'dos', 'das', 'em', 'no', 'na', 'nos', 'nas',
+    'e', 'um', 'uma', 'para', 'por', 'com', 'que', 'se', 'sobre', 'ao', 'aos',
+  ]);
+  return new Set(
+    normalized
+      .split(' ')
+      .filter((tok) => tok.length > 2 && !stopwords.has(tok))
+  );
+}
 
-  return `<!DOCTYPE html>
-<html lang="pt-BR">
-<body style="margin:0;padding:24px;background:#050505;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
-  <table role="presentation" style="max-width:600px;margin:0 auto;width:100%;background:#111216;border:1px solid #22242a;border-radius:16px;padding:24px;">
-    <tr>
-      <td>
-        <div style="font-size:11px;letter-spacing:0.12em;color:#a1a1aa;font-weight:700;margin-bottom:8px;">FATOSBR · ${badge}</div>
-        <h1 style="margin:0 0 8px 0;font-size:22px;color:#ffffff;">${escapeHtml(params.title)}</h1>
-        <p style="margin:0 0 20px 0;font-size:14px;color:#a1a1aa;line-height:1.5;">${escapeHtml(params.description)}</p>
-      </td>
-    </tr>
-    ${itemsHtml}
-    <tr>
-      <td style="padding-top:20px;font-size:11px;color:#71717a;text-align:center;">
-        FatosBR · <a href="${escapeHtml(`${appBaseUrl}/?tab=briefings`)}" style="color:#a1a1aa;text-decoration:underline;">Ler na plataforma</a> · <a href="${escapeHtml(`${appBaseUrl}/?tab=profile`)}" style="color:#a1a1aa;text-decoration:underline;">Gerenciar preferências</a>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>`;
+function isNearDuplicateTitle(titleA: string, titleB: string): boolean {
+  const normA = titleA.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  const normB = titleB.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+
+  const tokensA = normalizeTitleTokens(titleA);
+  const tokensB = normalizeTitleTokens(titleB);
+  if (tokensA.size === 0 || tokensB.size === 0) return false;
+
+  let intersection = 0;
+  for (const t of tokensA) {
+    if (tokensB.has(t)) intersection++;
+  }
+  const union = tokensA.size + tokensB.size - intersection;
+  const jaccard = union > 0 ? intersection / union : 0;
+  return jaccard >= 0.72;
 }
 
 async function fetchUserSchedulePreferences(
@@ -676,50 +1113,107 @@ async function fetchUserSchedulePreferences(
   eveningTime: string;
   morningEnabled: boolean;
   eveningEnabled: boolean;
+  inAppEnabled: boolean;
+  weekendEdition: boolean;
   briefingEmail: string | null;
+  rawSettings: any;
+  error?: string;
 }> {
   let prefRow: any = null;
   let settingsRow: any = null;
+  let prefErrMsg: string | null = null;
+  let settingsErrMsg: string | null = null;
 
   try {
     let { data, error } = await supabase
       .from('user_preferences')
-      .select('timezone, morning_time, evening_time, email_morning_briefing, email_evening_briefing, briefing_email')
+      .select(
+        'timezone, morning_time, evening_time, email_morning_briefing, email_evening_briefing, weekend_edition, briefing_email'
+      )
       .eq('id', userId)
       .maybeSingle();
 
     if (error && isMissingColumnError(error)) {
       const retry = await supabase
         .from('user_preferences')
-        .select('timezone, email_morning_briefing, email_evening_briefing, briefing_email')
+        .select('timezone, email_morning_briefing, email_evening_briefing, weekend_edition, briefing_email')
         .eq('id', userId)
         .maybeSingle();
       data = retry.data;
+      error = retry.error;
     }
-    prefRow = data || null;
-  } catch {}
+    if (error && !isMissingRelationError(error)) {
+      prefErrMsg = error.message || 'Erro ao consultar user_preferences';
+    } else {
+      prefRow = data || null;
+    }
+  } catch (err: any) {
+    prefErrMsg = err?.message || 'Exceção ao consultar user_preferences';
+  }
 
   try {
     let { data, error } = await supabase
       .from('user_settings')
-      .select('timezone, morning_time, evening_time, email_morning_briefing, email_evening_briefing, briefing_email')
+      .select('*')
       .eq('user_id', userId)
       .maybeSingle();
 
     if (error && isMissingColumnError(error)) {
       const retry = await supabase
         .from('user_settings')
-        .select('timezone, briefing_email')
+        .select('timezone, briefing_email, email_morning_briefing, email_evening_briefing, weekend_edition, notification_settings')
         .eq('user_id', userId)
         .maybeSingle();
       data = retry.data;
+      error = retry.error;
     }
-    settingsRow = data || null;
-  } catch {}
+    if (error && !isMissingRelationError(error)) {
+      settingsErrMsg = error.message || 'Erro ao consultar user_settings';
+    } else {
+      settingsRow = data || null;
+    }
+  } catch (err: any) {
+    settingsErrMsg = err?.message || 'Exceção ao consultar user_settings';
+  }
 
-  const rawMorningEnabled = settingsRow?.email_morning_briefing ?? prefRow?.email_morning_briefing;
-  const rawEveningEnabled = settingsRow?.email_evening_briefing ?? prefRow?.email_evening_briefing;
-  const rawEmail = settingsRow?.briefing_email || prefRow?.briefing_email || null;
+  if (settingsErrMsg && prefErrMsg) {
+    return {
+      timezone: DEFAULT_BRIEFING_TIMEZONE,
+      morningTime: DEFAULT_MORNING_TIME,
+      eveningTime: DEFAULT_EVENING_TIME,
+      morningEnabled: false,
+      eveningEnabled: false,
+      inAppEnabled: false,
+      weekendEdition: false,
+      briefingEmail: null,
+      rawSettings: null,
+      error: `${settingsErrMsg} | ${prefErrMsg}`,
+    };
+  }
+  if (settingsErrMsg) {
+    return {
+      timezone: DEFAULT_BRIEFING_TIMEZONE,
+      morningTime: DEFAULT_MORNING_TIME,
+      eveningTime: DEFAULT_EVENING_TIME,
+      morningEnabled: false,
+      eveningEnabled: false,
+      inAppEnabled: false,
+      weekendEdition: false,
+      briefingEmail: null,
+      rawSettings: null,
+      error: settingsErrMsg,
+    };
+  }
+
+  const ns =
+    settingsRow?.notification_settings && typeof settingsRow.notification_settings === 'object'
+      ? settingsRow.notification_settings
+      : null;
+
+  const rawMorningEnabled = prefRow?.email_morning_briefing ?? settingsRow?.email_morning_briefing;
+  const rawEveningEnabled = prefRow?.email_evening_briefing ?? settingsRow?.email_evening_briefing;
+  const rawWeekendEdition = prefRow?.weekend_edition ?? settingsRow?.weekend_edition;
+  const rawEmail = prefRow?.briefing_email || settingsRow?.briefing_email || null;
 
   return {
     timezone: resolveTimezone(prefRow?.timezone || settingsRow?.timezone),
@@ -733,14 +1227,173 @@ async function fetchUserSchedulePreferences(
     ),
     morningEnabled: rawMorningEnabled !== false,
     eveningEnabled: rawEveningEnabled !== false,
+    inAppEnabled: ns?.dailyBriefings !== false,
+    weekendEdition: Boolean(rawWeekendEdition),
     briefingEmail: rawEmail ? String(rawEmail).trim() : null,
+    rawSettings: settingsRow,
   };
+}
+
+async function loadMergedCandidateUsers(supabase: any): Promise<{
+  users: EligibleBriefingUser[];
+  rawSettingsByUser: Map<string, any>;
+}> {
+  const fetchPrefs = async () => {
+    const full = await (supabase as any)
+      .from('user_preferences')
+      .select(
+        'id, briefing_email, email_morning_briefing, email_evening_briefing, weekend_edition, timezone, morning_time, evening_time'
+      );
+    if (full?.error && isMissingColumnError(full.error)) {
+      return (supabase as any)
+        .from('user_preferences')
+        .select('id, briefing_email, email_morning_briefing, email_evening_briefing, weekend_edition, timezone');
+    }
+    return full;
+  };
+
+  const fetchSettings = async () => {
+    const full = await (supabase as any).from('user_settings').select('*');
+    if (full?.error && isMissingColumnError(full.error)) {
+      return (supabase as any)
+        .from('user_settings')
+        .select(
+          'user_id, briefing_email, email_morning_briefing, email_evening_briefing, weekend_edition, timezone, notification_settings'
+        );
+    }
+    return full;
+  };
+
+  const [prefsRes, settingsRes] = await Promise.all([fetchPrefs(), fetchSettings()]);
+
+  const prefsMissing = Boolean(prefsRes?.error && isMissingRelationError(prefsRes.error));
+  const settingsMissing = Boolean(settingsRes?.error && isMissingRelationError(settingsRes.error));
+
+  if (prefsRes?.error && !prefsMissing) {
+    throw new Error(`Falha ao consultar user_preferences: ${prefsRes.error.message}`);
+  }
+  if (settingsRes?.error && !settingsMissing) {
+    throw new Error(`Falha ao consultar user_settings: ${settingsRes.error.message}`);
+  }
+
+  const mergedByUser = new Map<string, any>();
+  const rawSettingsByUser = new Map<string, any>();
+
+  for (const row of prefsRes?.data || []) {
+    const uid = row?.id ? String(row.id) : '';
+    if (uid) mergedByUser.set(uid, { ...row });
+  }
+
+  for (const sRow of settingsRes?.data || []) {
+    const uid = sRow?.user_id ? String(sRow.user_id) : '';
+    if (!uid) continue;
+    rawSettingsByUser.set(uid, sRow);
+    const existing = mergedByUser.get(uid) || {};
+    mergedByUser.set(uid, {
+      ...existing,
+      briefing_email: existing.briefing_email || sRow.briefing_email,
+      email_morning_briefing: existing.email_morning_briefing ?? sRow.email_morning_briefing,
+      email_evening_briefing: existing.email_evening_briefing ?? sRow.email_evening_briefing,
+      weekend_edition: existing.weekend_edition ?? sRow.weekend_edition,
+      timezone: existing.timezone ?? sRow.timezone,
+      morning_time: existing.morning_time ?? sRow.morning_time,
+      evening_time: existing.evening_time ?? sRow.evening_time,
+      notification_settings: sRow.notification_settings ?? existing.notification_settings,
+    });
+  }
+
+  const users: EligibleBriefingUser[] = [];
+  for (const [uid, row] of mergedByUser.entries()) {
+    const ns =
+      row.notification_settings && typeof row.notification_settings === 'object'
+        ? row.notification_settings
+        : null;
+    users.push({
+      userId: uid,
+      email: row.briefing_email ? String(row.briefing_email).trim() : null,
+      morningEnabled: row.email_morning_briefing !== false,
+      eveningEnabled: row.email_evening_briefing !== false,
+      inAppEnabled: ns?.dailyBriefings !== false,
+      weekendEdition: Boolean(row.weekend_edition),
+      timezone: resolveTimezone(row.timezone),
+      morningTime: normalizeScheduleTime(row.morning_time, DEFAULT_MORNING_TIME),
+      eveningTime: normalizeScheduleTime(row.evening_time, DEFAULT_EVENING_TIME),
+    });
+  }
+
+  return { users, rawSettingsByUser };
+}
+
+async function queryEventsWithColumnFallback(
+  supabase: any,
+  cutoffIso: string,
+  limit = 60
+): Promise<any> {
+  const columnSets = [
+    'id, title, summary, why_it_matters, category, status, image_url, relevance_score, article_count, published_at, updated_at',
+    'id, title, summary, why_it_matters, relevance_score, published_at',
+    'id, title, summary, relevance_score, published_at',
+  ];
+
+  let lastRes: any = { data: [], error: null };
+  for (const cols of columnSets) {
+    const res = await (supabase as any)
+      .from('events')
+      .select(cols)
+      .gte('published_at', cutoffIso)
+      .order('relevance_score', { ascending: false })
+      .order('published_at', { ascending: false })
+      .limit(limit);
+
+    if (!res?.error || !isMissingColumnError(res.error)) {
+      return res;
+    }
+    lastRes = res;
+  }
+  return lastRes;
 }
 
 export const briefingEngine = {
   /**
+   * Avalia políticas reais de acesso/assinatura/pausa/bloqueio em lote para os userIds informados.
+   */
+  async evaluateUsersAccess(
+    userIds: string[],
+    referenceDate = new Date()
+  ): Promise<Map<string, { allowed: boolean; reason?: string; isAdmin?: boolean }>> {
+    const rawSettingsByUser = new Map<string, any>();
+    if (userIds.length > 0) {
+      const { getServerSupabase: getSb } = getDeps();
+      const supabase = getSb() as any;
+      try {
+        for (const chunk of chunkArray(userIds, 100)) {
+          const { data: settingsRows } = await supabase
+            .from('user_settings')
+            .select('*')
+            .in('user_id', chunk);
+          for (const row of settingsRows || []) {
+            if (row?.user_id) {
+              rawSettingsByUser.set(String(row.user_id), row);
+            }
+          }
+        }
+      } catch {}
+    }
+
+    const res = await evaluateBriefingUsersAccess(
+      userIds,
+      rawSettingsByUser,
+      referenceDate.getTime()
+    );
+    if (res.error) {
+      throw new Error(`Falha ao validar acesso de usuários: ${res.error}`);
+    }
+    return res.decisions;
+  },
+
+  /**
    * Lista usuários elegíveis a partir de public.user_preferences / public.user_settings,
-   * respeitando preferências de horário (morning_time / evening_time) e fuso horário individual.
+   * respeitando controle de acesso/assinatura, fuso horário, horário individual e final de semana.
    */
   async listEligibleUsers(
     type: BriefingEditionType,
@@ -750,109 +1403,43 @@ export const briefingEngine = {
     const { getServerSupabase: getSb } = getDeps();
     const supabase = getSb();
 
-    const fetchPrefs = async () => {
-      const full = await (supabase as any)
-        .from('user_preferences')
-        .select(
-          'id, briefing_email, email_morning_briefing, email_evening_briefing, weekend_edition, timezone, morning_time, evening_time'
-        );
-      if (full?.error && isMissingColumnError(full.error)) {
-        return (supabase as any)
-          .from('user_preferences')
-          .select(
-            'id, briefing_email, email_morning_briefing, email_evening_briefing, weekend_edition, timezone'
-          );
-      }
-      return full;
-    };
+    const { users: allMerged, rawSettingsByUser } = await loadMergedCandidateUsers(supabase);
+    if (allMerged.length === 0) return [];
 
-    const fetchSettings = async () => {
-      const full = await (supabase as any)
-        .from('user_settings')
-        .select(
-          'user_id, briefing_email, email_morning_briefing, email_evening_briefing, weekend_edition, timezone, morning_time, evening_time, notification_settings'
-        );
-      if (full?.error && isMissingColumnError(full.error)) {
-        return (supabase as any)
-          .from('user_settings')
-          .select(
-            'user_id, briefing_email, email_morning_briefing, email_evening_briefing, weekend_edition, timezone, notification_settings'
-          );
-      }
-      return full;
-    };
-
-    const [prefsRes, settingsRes] = await Promise.all([fetchPrefs(), fetchSettings()]);
-
-    const prefsMissing = Boolean(prefsRes?.error && isMissingRelationError(prefsRes.error));
-    const settingsMissing = Boolean(settingsRes?.error && isMissingRelationError(settingsRes.error));
-
-    if (prefsRes?.error && !prefsMissing) {
-      throw new Error(`Falha ao consultar user_preferences: ${prefsRes.error.message}`);
-    }
-    if (settingsRes?.error && !settingsMissing && prefsMissing) {
-      throw new Error(`Falha ao consultar user_settings: ${settingsRes.error.message}`);
+    const accessRes = await evaluateBriefingUsersAccess(
+      allMerged.map((u) => u.userId),
+      rawSettingsByUser,
+      referenceDate.getTime()
+    );
+    if (accessRes.error) {
+      throw new Error(`Falha ao validar acesso de usuários: ${accessRes.error}`);
     }
 
-    const mergedByUser = new Map<string, any>();
+    const eligible: EligibleBriefingUser[] = [];
+    for (const u of allMerged) {
+      const editionEmailEnabled = type === 'EVENING' ? u.eveningEnabled : u.morningEnabled;
+      // Permite usuários com in-app ativo mesmo quando opt-out de e-mail (para briefings in-app);
+      // porém mantém o contrato onde email_morning/evening_briefing=false só pula se não usar email ou ambos desativados.
+      if (!editionEmailEnabled) continue;
+      if (!u.weekendEdition && isWeekendInTimezone(referenceDate, u.timezone)) continue;
 
-    for (const row of prefsRes?.data || []) {
-      const uid = row?.id ? String(row.id) : '';
-      if (uid) mergedByUser.set(uid, { ...row });
-    }
-
-    for (const sRow of settingsRes?.data || []) {
-      const uid = sRow?.user_id ? String(sRow.user_id) : '';
-      if (!uid) continue;
-      const existing = mergedByUser.get(uid) || {};
-      mergedByUser.set(uid, {
-        ...existing,
-        briefing_email: sRow.briefing_email ?? existing.briefing_email,
-        email_morning_briefing: sRow.email_morning_briefing ?? existing.email_morning_briefing,
-        email_evening_briefing: sRow.email_evening_briefing ?? existing.email_evening_briefing,
-        weekend_edition: sRow.weekend_edition ?? existing.weekend_edition,
-        timezone: existing.timezone ?? sRow.timezone,
-        morning_time: existing.morning_time ?? sRow.morning_time,
-        evening_time: existing.evening_time ?? sRow.evening_time,
-        notification_settings: sRow.notification_settings ?? existing.notification_settings,
-      });
-    }
-
-    const users: EligibleBriefingUser[] = [];
-    for (const [uid, row] of mergedByUser.entries()) {
-      const morningEnabled = row.email_morning_briefing !== false;
-      const eveningEnabled = row.email_evening_briefing !== false;
-      const weekendEdition = Boolean(row.weekend_edition);
-      const timezone = resolveTimezone(row.timezone);
-      const morningTime = normalizeScheduleTime(row.morning_time, DEFAULT_MORNING_TIME);
-      const eveningTime = normalizeScheduleTime(row.evening_time, DEFAULT_EVENING_TIME);
-
-      if (type === 'MORNING' && !morningEnabled) continue;
-      if (type === 'EVENING' && !eveningEnabled) continue;
-      if (!weekendEdition && isWeekendInTimezone(referenceDate, timezone)) continue;
-
-      const userCandidate: EligibleBriefingUser = {
-        userId: uid,
-        email: row.briefing_email ? String(row.briefing_email).trim() : null,
-        morningEnabled,
-        eveningEnabled,
-        weekendEdition,
-        timezone,
-        morningTime,
-        eveningTime,
-      };
+      const accessDecision = accessRes.decisions.get(u.userId);
+      if (accessDecision && !accessDecision.allowed) continue;
 
       if (
         options?.respectScheduleWindow &&
-        !isUserWithinScheduleWindow(userCandidate, type, referenceDate)
+        !isUserWithinScheduleWindow(u, type, referenceDate)
       ) {
         continue;
       }
 
-      users.push(userCandidate);
+      eligible.push({
+        ...u,
+        accessAllowed: true,
+      });
     }
 
-    return users;
+    return eligible;
   },
 
   async prefetchEventPool(
@@ -876,19 +1463,13 @@ export const briefingEngine = {
       }
     };
 
-    const recentEventsRes = await (supabase as any)
-      .from('events')
-      .select('id, title, summary, why_it_matters, relevance_score, published_at')
-      .gte('published_at', cutoffIso)
-      .order('relevance_score', { ascending: false })
-      .order('published_at', { ascending: false })
-      .limit(40);
+    const recentEventsRes = await queryEventsWithColumnFallback(supabase, cutoffIso, 60);
 
     if (recentEventsRes.error) {
       throw new Error(`Falha ao consultar acontecimentos reais: ${recentEventsRes.error.message}`);
     }
 
-    const candidates: BriefingEventCandidate[] = (recentEventsRes.data || [])
+    const rawCandidates: BriefingEventCandidate[] = (recentEventsRes.data || [])
       .filter((e: any) => e?.id && e?.title)
       .map((e: any) => ({
         id: String(e.id),
@@ -897,9 +1478,14 @@ export const briefingEngine = {
         why_it_matters: e.why_it_matters ? String(e.why_it_matters) : undefined,
         relevance_score: Number(e.relevance_score ?? 75),
         published_at: String(e.published_at || new Date().toISOString()),
+        updated_at: e.updated_at ? String(e.updated_at) : undefined,
+        status: e.status ? String(e.status) : undefined,
+        category: e.category ? String(e.category) : undefined,
+        image_url: e.image_url ? String(e.image_url) : undefined,
+        article_count: typeof e.article_count === 'number' ? e.article_count : undefined,
       }));
 
-    if (candidates.length === 0) {
+    if (rawCandidates.length === 0) {
       return {
         cutoffIso,
         candidates: [],
@@ -908,10 +1494,14 @@ export const briefingEngine = {
         eaRows: [],
         articleSourceById: new Map(),
         esRows: [],
+        topicNameById: new Map(),
+        sourceNameById: new Map(),
+        eventTopicIdsMap: new Map(),
+        eventSourceNamesMap: new Map(),
       };
     }
 
-    const candidateIds = candidates.map((c) => c.id);
+    const candidateIds = rawCandidates.map((c) => c.id);
     const [eeRes, etRes, eaRes, esRes] = await Promise.all([
       safeSelect(() => (supabase as any).from('event_entities').select('event_id, entity_id').in('event_id', candidateIds)),
       safeSelect(() => (supabase as any).from('event_topics').select('event_id, topic_id').in('event_id', candidateIds)),
@@ -919,22 +1509,101 @@ export const briefingEngine = {
       safeSelect(() => (supabase as any).from('event_sources').select('event_id, source_id').in('event_id', candidateIds)),
     ]);
 
+    const etRows = (etRes.data || [])
+      .filter((r: any) => r?.event_id && r?.topic_id)
+      .map((r: any) => ({ event_id: String(r.event_id), topic_id: String(r.topic_id) }));
     const eaRows = (eaRes.data || [])
       .filter((r: any) => r?.event_id && r?.article_id)
       .map((r: any) => ({ event_id: String(r.event_id), article_id: String(r.article_id) }));
+    const esRows = (esRes.data || [])
+      .filter((r: any) => r?.event_id && r?.source_id)
+      .map((r: any) => ({ event_id: String(r.event_id), source_id: String(r.source_id) }));
+
     const articleIds = Array.from(new Set(eaRows.map((r: any) => r.article_id)));
+    const topicIds = Array.from(new Set(etRows.map((r: any) => r.topic_id)));
     const articleSourceById = new Map<string, string>();
 
-    if (articleIds.length > 0) {
-      const { data: artRows } = await safeSelect(() =>
-        (supabase as any).from('articles').select('id, source_id').in('id', articleIds)
+    const [artRes, topicsRes] = await Promise.all([
+      articleIds.length > 0
+        ? safeSelect(() => (supabase as any).from('articles').select('id, source_id').in('id', articleIds))
+        : Promise.resolve({ data: [] }),
+      topicIds.length > 0
+        ? safeSelect(() => (supabase as any).from('topics').select('id, name').in('id', topicIds))
+        : Promise.resolve({ data: [] }),
+    ]);
+
+    for (const a of artRes?.data || []) {
+      if (a?.id && a?.source_id) {
+        articleSourceById.set(String(a.id), String(a.source_id));
+      }
+    }
+
+    const topicNameById = new Map<string, string>();
+    for (const t of topicsRes?.data || []) {
+      if (t?.id && t?.name) {
+        topicNameById.set(String(t.id), String(t.name));
+      }
+    }
+
+    const allSourceIds = Array.from(
+      new Set([
+        ...Array.from(articleSourceById.values()),
+        ...esRows.map((r: any) => r.source_id),
+      ])
+    );
+
+    const sourceNameById = new Map<string, string>();
+    if (allSourceIds.length > 0) {
+      let srcRes = await safeSelect(() =>
+        (supabase as any).from('news_sources').select('id, name').in('id', allSourceIds)
       );
-      for (const a of artRows || []) {
-        if (a?.id && a?.source_id) {
-          articleSourceById.set(String(a.id), String(a.source_id));
+      if (!srcRes?.data || srcRes.data.length === 0) {
+        srcRes = await safeSelect(() =>
+          (supabase as any).from('sources').select('id, name').in('id', allSourceIds)
+        );
+      }
+      for (const s of srcRes?.data || []) {
+        if (s?.id && s?.name) {
+          sourceNameById.set(String(s.id), String(s.name));
         }
       }
     }
+
+    const eventTopicIdsMap = new Map<string, string[]>();
+    for (const r of etRows) {
+      const list = eventTopicIdsMap.get(r.event_id) || [];
+      if (!list.includes(r.topic_id)) list.push(r.topic_id);
+      eventTopicIdsMap.set(r.event_id, list);
+    }
+
+    const eventSourceNamesMap = new Map<string, string[]>();
+    const addSourceName = (eventId: string, sid: string) => {
+      const sName = sourceNameById.get(sid);
+      if (!sName) return;
+      const list = eventSourceNamesMap.get(eventId) || [];
+      if (!list.includes(sName)) list.push(sName);
+      eventSourceNamesMap.set(eventId, list);
+    };
+    for (const r of eaRows) {
+      const sid = articleSourceById.get(r.article_id);
+      if (sid) addSourceName(r.event_id, sid);
+    }
+    for (const r of esRows) {
+      addSourceName(r.event_id, r.source_id);
+    }
+
+    const candidates = rawCandidates.map((c) => {
+      const tIds = eventTopicIdsMap.get(c.id) || [];
+      const tNames = tIds.map((id) => topicNameById.get(id)).filter((n): n is string => Boolean(n));
+      const sNames = eventSourceNamesMap.get(c.id) || [];
+      return {
+        ...c,
+        topicIds: tIds,
+        topicNames: tNames,
+        sourceNames: sNames,
+        category: c.category || tNames[0],
+      };
+    });
 
     return {
       cutoffIso,
@@ -943,27 +1612,28 @@ export const briefingEngine = {
         event_id: String(r.event_id),
         entity_id: String(r.entity_id),
       })),
-      etRows: (etRes.data || []).map((r: any) => ({
-        event_id: String(r.event_id),
-        topic_id: String(r.topic_id),
-      })),
+      etRows,
       eaRows,
       articleSourceById,
-      esRows: (esRes.data || [])
-        .filter((r: any) => r?.event_id && r?.source_id)
-        .map((r: any) => ({
-          event_id: String(r.event_id),
-          source_id: String(r.source_id),
-        })),
+      esRows,
+      topicNameById,
+      sourceNameById,
+      eventTopicIdsMap,
+      eventSourceNamesMap,
     };
   },
 
   /**
-   * Etapa 1: Seleção de acontecimentos reais persistidos para o usuário (nunca inventa notícias).
+   * Etapa 1: Seleção editorial personalizada de acontecimentos reais persistidos.
+   * Inclui boost para seguidos, priorização pela janela da edição, deduplicação por título
+   * normalizado e diversidade temática (máx 2 por tema quando houver alternativas).
    */
   async selectEventsForUser(
     userId: string,
     options?: {
+      type?: BriefingEditionType;
+      periodStart?: string;
+      periodEnd?: string;
       windowHours?: number;
       limit?: number;
       referenceDate?: Date;
@@ -996,13 +1666,7 @@ export const briefingEngine = {
       safeSelect(() => (supabase as any).from('user_source_follows').select('source_id').eq('user_id', userId)),
       pool
         ? Promise.resolve({ data: pool.candidates, error: null })
-        : (supabase as any)
-            .from('events')
-            .select('id, title, summary, why_it_matters, relevance_score, published_at')
-            .gte('published_at', cutoffIso)
-            .order('relevance_score', { ascending: false })
-            .order('published_at', { ascending: false })
-            .limit(40),
+        : queryEventsWithColumnFallback(supabase, cutoffIso, 60),
     ]);
 
     if (recentEventsRes.error) {
@@ -1020,6 +1684,11 @@ export const briefingEngine = {
             why_it_matters: e.why_it_matters ? String(e.why_it_matters) : undefined,
             relevance_score: Number(e.relevance_score ?? 75),
             published_at: String(e.published_at || new Date().toISOString()),
+            updated_at: e.updated_at ? String(e.updated_at) : undefined,
+            status: e.status ? String(e.status) : undefined,
+            category: e.category ? String(e.category) : undefined,
+            image_url: e.image_url ? String(e.image_url) : undefined,
+            article_count: typeof e.article_count === 'number' ? e.article_count : undefined,
           }));
 
     if (candidates.length === 0) {
@@ -1057,7 +1726,8 @@ export const briefingEngine = {
       }
     }
 
-    if (followedTopicIds.size > 0 && candidateIds.length > 0) {
+    const standaloneTopicIdsByEvent = new Map<string, string[]>();
+    if ((followedTopicIds.size > 0 || !pool) && candidateIds.length > 0) {
       const etRows = pool
         ? pool.etRows
         : (
@@ -1066,8 +1736,14 @@ export const briefingEngine = {
             )
           ).data || [];
       for (const r of etRows) {
-        if (followedTopicIds.has(String(r.topic_id))) {
-          addBoost(String(r.event_id));
+        const eid = String(r.event_id || '');
+        const tid = String(r.topic_id || '');
+        if (!eid || !tid) continue;
+        const list = standaloneTopicIdsByEvent.get(eid) || [];
+        if (!list.includes(tid)) list.push(tid);
+        standaloneTopicIdsByEvent.set(eid, list);
+        if (followedTopicIds.has(tid)) {
+          addBoost(eid);
         }
       }
     }
@@ -1110,7 +1786,6 @@ export const briefingEngine = {
         }
       }
 
-      // Compatibilidade com eventual tabela event_sources
       const esRows = pool
         ? pool.esRows
         : (
@@ -1129,45 +1804,140 @@ export const briefingEngine = {
       }
     }
 
+    const periodStartMs = options?.periodStart ? Date.parse(options.periodStart) : NaN;
+    const periodEndMs = options?.periodEnd ? Date.parse(options.periodEnd) : NaN;
+    const hasPeriodBounds = Number.isFinite(periodStartMs) && Number.isFinite(periodEndMs);
+
     const ranked = [...candidates]
       .map((c) => {
         const matchCount = boostedEventSignals.get(c.id) || 0;
+        const followBoost = matchCount > 0 ? 25 + Math.min(matchCount - 1, 3) * 10 : 0;
+
+        let periodBoost = 0;
+        if (hasPeriodBounds) {
+          const pubMs = Date.parse(c.published_at || '');
+          const updMs = c.updated_at ? Date.parse(c.updated_at) : NaN;
+          if (Number.isFinite(pubMs) && pubMs >= periodStartMs && pubMs <= periodEndMs) {
+            periodBoost += 8;
+          }
+          if (
+            options?.type === 'EVENING' &&
+            Number.isFinite(updMs) &&
+            updMs >= periodStartMs &&
+            updMs <= periodEndMs &&
+            (!Number.isFinite(pubMs) || updMs > pubMs)
+          ) {
+            periodBoost += 4;
+          }
+        }
+
+        const resolvedTopicIds = c.topicIds || standaloneTopicIdsByEvent.get(c.id) || [];
+
         return {
           ...c,
+          topicIds: resolvedTopicIds,
           isFollowedMatch: matchCount > 0,
-          _boostPoints: matchCount > 0 ? 25 + Math.min(matchCount - 1, 3) * 10 : 0,
+          _effectiveScore: c.relevance_score + followBoost + periodBoost,
         };
       })
       .sort((a, b) => {
-        const scoreDiff = b.relevance_score + b._boostPoints - (a.relevance_score + a._boostPoints);
+        const scoreDiff = b._effectiveScore - a._effectiveScore;
         if (scoreDiff !== 0) return scoreDiff;
-        return new Date(b.published_at).getTime() - new Date(a.published_at).getTime();
+        const timeDiff = new Date(b.published_at).getTime() - new Date(a.published_at).getTime();
+        if (timeDiff !== 0) return timeDiff;
+        return a.id.localeCompare(b.id);
       })
-      .map(({ _boostPoints, ...rest }) => rest);
+      .map(({ _effectiveScore, ...rest }) => rest);
 
-    return ranked.slice(0, limit);
+    // Deduplicação por título normalizado + diversidade temática (máx 2 por tema quando houver alternativas)
+    const deduped: BriefingEventCandidate[] = [];
+    for (const cand of ranked) {
+      if (deduped.some((existing) => isNearDuplicateTitle(existing.title, cand.title))) {
+        continue;
+      }
+      deduped.push(cand);
+    }
+
+    const topicCounts = new Map<string, number>();
+    const primaryPicked: BriefingEventCandidate[] = [];
+    const deferredByDiversity: BriefingEventCandidate[] = [];
+
+    for (const cand of deduped) {
+      const topicKey =
+        (cand.topicIds && cand.topicIds[0]) ||
+        (cand.category ? cand.category.trim().toLowerCase() : '');
+
+      if (!topicKey) {
+        primaryPicked.push(cand);
+        continue;
+      }
+
+      const currentCount = topicCounts.get(topicKey) || 0;
+      if (currentCount < 2) {
+        topicCounts.set(topicKey, currentCount + 1);
+        primaryPicked.push(cand);
+      } else {
+        deferredByDiversity.push(cand);
+      }
+    }
+
+    const combined = [...primaryPicked, ...deferredByDiversity];
+    return combined.slice(0, limit);
   },
 
   /**
-   * Executa as etapas 1..7 para um usuário específico com prevenção de duplicidade por (user_id, type, local_date).
+   * Executa as etapas 1..7 para um usuário específico com controle de acesso,
+   * recuperação de slots interrompidos, verificação de itens, suporte a dryRun
+   * e prevenção de duplicidade por (user_id, type, local_date).
    */
   async generateForUser(params: {
     userId: string;
     type: BriefingEditionType;
     briefingEmail?: string | null;
     sendEmail?: boolean;
+    dryRun?: boolean;
+    respectScheduleWindow?: boolean;
     referenceDate?: Date;
     timezone?: string | null;
     morningTime?: string | null;
     eveningTime?: string | null;
     retryDelayBaseMs?: number;
     prefetchedEventPool?: PrefetchedBriefingEventPool;
+    prefetchedAccessDecision?: { allowed: boolean; reason?: string };
+    prefetchedSchedulePrefs?: {
+      timezone: string;
+      morningTime: string;
+      eveningTime: string;
+      morningEnabled: boolean;
+      eveningEnabled: boolean;
+      inAppEnabled: boolean;
+      weekendEdition: boolean;
+      briefingEmail: string | null;
+      rawSettings: any;
+    };
   }): Promise<GenerateBriefingResult> {
-    const { getServerSupabase: getSb, getServerKeys: getKeys, fetchFn } = getDeps();
+    const d = getDeps();
+    const { getServerSupabase: getSb, getServerKeys: getKeys, fetchFn } = d;
     const supabase = getSb();
     const refDate = params.referenceDate || new Date();
+    const isDryRun = Boolean(params.dryRun);
 
-    const userSchedule = await fetchUserSchedulePreferences(supabase, params.userId);
+    const userSchedule = params.prefetchedSchedulePrefs
+      ? { ...params.prefetchedSchedulePrefs, error: undefined }
+      : await fetchUserSchedulePreferences(supabase, params.userId);
+
+    if (userSchedule.error) {
+      return {
+        userId: params.userId,
+        type: params.type,
+        status: 'FAILED',
+        ...(isDryRun ? { dryRun: true } : {}),
+        eventsCount: 0,
+        error: sanitizeRunErrorMessage(
+          `Falha ao carregar preferências de usuário (fail-closed): ${userSchedule.error}`
+        ),
+      };
+    }
 
     const effectiveTimezone = params.timezone ? resolveTimezone(params.timezone) : userSchedule.timezone;
     const effectiveMorningTime = params.morningTime
@@ -1182,6 +1952,7 @@ export const briefingEngine = {
       '';
     const userEditionOptIn =
       params.type === 'EVENING' ? userSchedule.eveningEnabled : userSchedule.morningEnabled;
+    const inAppEnabled = userSchedule.inAppEnabled;
 
     const { localDate, dayStart, dayEnd, periodStart, periodEnd, scheduledFor, dateLabelPt } =
       getBriefingPeriodWindow(params.type, refDate, {
@@ -1189,6 +1960,104 @@ export const briefingEngine = {
         morningTime: effectiveMorningTime,
         eveningTime: effectiveEveningTime,
       });
+
+    // Controle de acesso / assinatura / pausa / bloqueio (paridade NotificationEngine)
+    let accessDecision = params.prefetchedAccessDecision;
+    if (!accessDecision) {
+      const rawSettingsMap = new Map<string, any>();
+      if (userSchedule.rawSettings) {
+        rawSettingsMap.set(params.userId, userSchedule.rawSettings);
+      }
+      const accessRes = await evaluateBriefingUsersAccess(
+        [params.userId],
+        rawSettingsMap,
+        refDate.getTime()
+      );
+      if (accessRes.error) {
+        return {
+          userId: params.userId,
+          type: params.type,
+          status: 'FAILED',
+          ...(isDryRun ? { dryRun: true } : {}),
+          localDate,
+          periodStart,
+          periodEnd,
+          eventsCount: 0,
+          error: sanitizeRunErrorMessage(
+            `Falha ao validar elegibilidade de acesso (fail-closed): ${accessRes.error}`
+          ),
+        };
+      }
+      accessDecision = accessRes.decisions.get(params.userId) || { allowed: true };
+    }
+
+    if (!accessDecision.allowed) {
+      return {
+        userId: params.userId,
+        type: params.type,
+        status: 'SKIPPED_DISABLED',
+        ...(isDryRun ? { dryRun: true } : {}),
+        localDate,
+        periodStart,
+        periodEnd,
+        eventsCount: 0,
+        accessBlockedReason: accessDecision.reason || 'ACCESS_BLOCKED',
+      };
+    }
+
+    // Se tanto leitura in-app quanto disparo de e-mail dessa edição estiverem desabilitados
+    if (!inAppEnabled && !userEditionOptIn) {
+      return {
+        userId: params.userId,
+        type: params.type,
+        status: 'SKIPPED_DISABLED',
+        ...(isDryRun ? { dryRun: true } : {}),
+        localDate,
+        periodStart,
+        periodEnd,
+        eventsCount: 0,
+        accessBlockedReason: 'ALL_CHANNELS_DISABLED',
+      };
+    }
+
+    if (params.respectScheduleWindow) {
+      if (!userSchedule.weekendEdition && isWeekendInTimezone(refDate, effectiveTimezone)) {
+        return {
+          userId: params.userId,
+          type: params.type,
+          status: 'SKIPPED_DISABLED',
+          ...(isDryRun ? { dryRun: true } : {}),
+          localDate,
+          periodStart,
+          periodEnd,
+          eventsCount: 0,
+          accessBlockedReason: 'WEEKEND_DISABLED',
+        };
+      }
+      if (
+        !isUserWithinScheduleWindow(
+          {
+            timezone: effectiveTimezone,
+            morningTime: effectiveMorningTime,
+            eveningTime: effectiveEveningTime,
+          },
+          params.type,
+          refDate
+        )
+      ) {
+        return {
+          userId: params.userId,
+          type: params.type,
+          status: 'SKIPPED_DISABLED',
+          ...(isDryRun ? { dryRun: true } : {}),
+          localDate,
+          periodStart,
+          periodEnd,
+          eventsCount: 0,
+          accessBlockedReason: 'OUTSIDE_SCHEDULE_WINDOW',
+        };
+      }
+    }
 
     // Verifica duplicidade utilizando preferencialmente (user_id, type, local_date),
     // alinhado a idx_briefing_delivery_slot, com fallback para (period_start, period_end) ou dia local.
@@ -1254,6 +2123,7 @@ export const briefingEngine = {
         userId: params.userId,
         type: params.type,
         status: 'FAILED',
+        ...(isDryRun ? { dryRun: true } : {}),
         localDate,
         periodStart,
         periodEnd,
@@ -1270,31 +2140,30 @@ export const briefingEngine = {
 
     const isRecoverableExisting = Boolean(
       existing?.id &&
-        (existing.status === 'FAILED' || existing.status === 'CANCELED' || isStaleGenerating)
+        (existing.status === 'PENDING' ||
+          existing.status === 'FAILED' ||
+          existing.status === 'CANCELED' ||
+          isStaleGenerating)
     );
 
     let prefetchedDelivery: Awaited<ReturnType<typeof getDeliveryRecord>> = null;
     let isReconcilingReadyEmail = false;
 
-    if (existing?.id && existing.status === 'READY' && params.sendEmail === true) {
+    if (existing?.id && existing.status === 'READY' && params.sendEmail === true && !isDryRun) {
       prefetchedDelivery = await getDeliveryRecord(String(existing.id));
       if (!prefetchedDelivery || prefetchedDelivery.status === 'PENDING') {
-        // Briefing estava READY sem envio prévio por e-mail
         isReconcilingReadyEmail = true;
       } else if (
         prefetchedDelivery.status === 'ACCEPTED' ||
         prefetchedDelivery.status === 'DELIVERED'
       ) {
-        // Resend aceitou (2xx), porém atualização de public.briefings para SENT falhou anteriormente
         isReconcilingReadyEmail = true;
       } else if (prefetchedDelivery.status === 'FAILED') {
-        // Só retenta envio automático se a janela de backoff (next_retry_at) já tiver expirado
         const nextRetryMs = prefetchedDelivery.next_retry_at
           ? new Date(prefetchedDelivery.next_retry_at).getTime()
           : Number.POSITIVE_INFINITY;
         isReconcilingReadyEmail = Number.isFinite(nextRetryMs) && nextRetryMs <= Date.now();
       } else {
-        // SENDING / BOUNCED / COMPLAINED / DELAYED: evita reenvio imediato duplicado
         isReconcilingReadyEmail = false;
       }
     }
@@ -1304,6 +2173,7 @@ export const briefingEngine = {
         userId: params.userId,
         type: params.type,
         status: 'SKIPPED_DUPLICATE',
+        ...(isDryRun ? { dryRun: true } : {}),
         briefingId: String(existing.id),
         localDate,
         periodStart,
@@ -1314,6 +2184,9 @@ export const briefingEngine = {
 
     // Etapa 1: Selecionar acontecimentos reais (não cria/sobrescreve briefing vazio como completo)
     const selectedEvents = await this.selectEventsForUser(params.userId, {
+      type: params.type,
+      periodStart,
+      periodEnd,
       referenceDate: refDate,
       prefetchedPool: params.prefetchedEventPool,
     });
@@ -1322,6 +2195,7 @@ export const briefingEngine = {
         userId: params.userId,
         type: params.type,
         status: 'SKIPPED_NO_EVENTS',
+        ...(isDryRun ? { dryRun: true } : {}),
         localDate,
         periodStart,
         periodEnd,
@@ -1338,6 +2212,60 @@ export const briefingEngine = {
         ? 'O fechamento dos principais acontecimentos apurados ao longo do dia.'
         : 'Os principais acontecimentos consolidados para iniciar o dia.';
 
+    const appBaseUrl = String(process.env.APP_URL || 'https://app.fatosbr.com.br').replace(/\/+$/, '');
+    const mappedEmailEvents: BriefingEmailEvent[] = selectedEvents.map((ev, idx) => {
+      const sec = classifyBriefingItemSection(ev, idx, selectedEvents.length);
+      return {
+        id: ev.id,
+        title: ev.title,
+        summary: ev.summary || '',
+        whyItMatters: ev.why_it_matters,
+        category: ev.category || ev.topicNames?.[0] || 'FatosBR',
+        sectionLabel: SECTION_LABEL_PT[sec],
+        isFollowedMatch: Boolean(ev.isFollowedMatch),
+        imageUrl: ev.image_url,
+        relativeTime: formatRelativeTimePt(ev.published_at, refDate),
+        sources: (ev.sourceNames || []).map((name) => ({ name })),
+      };
+    });
+
+    const renderedEmailHtml = buildEditorialBriefingHtml({
+      type: params.type === 'EVENING' ? 'evening' : 'morning',
+      date: dateLabelPt,
+      appUrl: appBaseUrl,
+      readingTime: `${Math.max(1, Math.ceil(selectedEvents.length * 0.6))} min de leitura`,
+      events: mappedEmailEvents,
+      includeFallbackDefaults: false,
+    });
+
+    // Modo Dry-Run: retorna exatamente o plano de geração sem escrever no banco nem enviar e-mail
+    if (isDryRun) {
+      const hasResendKey = Boolean(getKeys().RESEND);
+      const wouldSendEmail = Boolean(params.sendEmail && resolvedEmail && userEditionOptIn && hasResendKey);
+      return {
+        userId: params.userId,
+        type: params.type,
+        status: wouldSendEmail ? 'SENT' : 'READY',
+        dryRun: true,
+        localDate,
+        periodStart,
+        periodEnd,
+        eventsCount: selectedEvents.length,
+        selectedEvents,
+        htmlLength: renderedEmailHtml.length,
+        notificationCreated: false,
+        emailSent: false,
+        emailSkippedReason: !params.sendEmail || !resolvedEmail
+          ? 'DISABLED_OR_NO_EMAIL'
+          : !userEditionOptIn
+            ? 'OPTED_OUT'
+            : !hasResendKey
+              ? 'RESEND_UNCONFIGURED'
+              : 'DRY_RUN',
+        recoveredFromStatus: isRecoverableExisting ? String(existing?.status || '') : undefined,
+      };
+    }
+
     // Etapa 2: Criação do registro (ou recuperação / reconciliação de envio)
     let briefingId = '';
     const recoveredFromStatus = isRecoverableExisting ? String(existing?.status || '') : undefined;
@@ -1347,7 +2275,6 @@ export const briefingEngine = {
     } else if (isRecoverableExisting && existing?.id) {
       briefingId = String(existing.id);
 
-      // Limpa itens órfãos anteriores desse mesmo briefing antes de reescrever
       try {
         await (supabase as any).from('briefing_items').delete().eq('briefing_id', briefingId);
       } catch {}
@@ -1485,9 +2412,9 @@ export const briefingEngine = {
     }
 
     let notifCreated = false;
+    let itemsVerifiedCount: number | undefined;
     if (!isReconcilingReadyEmail) {
       // Etapa 3: Persistir itens ordenados em public.briefing_items
-      // Popula position (e order_index quando a coluna existe no esquema) com section canônico
       const itemsWithDualOrder = selectedEvents.map((ev, index) => ({
         briefing_id: briefingId,
         event_id: ev.id,
@@ -1530,6 +2457,88 @@ export const briefingEngine = {
         };
       }
 
+      // Verificação explícita de integridade dos itens persistidos antes de promover para READY
+      if (d.isPostgresConfigured()) {
+        try {
+          const cntRes = await d.executeSql(
+            `SELECT COUNT(*)::int AS cnt FROM public.briefing_items WHERE briefing_id = $1`,
+            [briefingId]
+          );
+          if (cntRes?.rows?.[0] && cntRes.rows[0].cnt !== undefined) {
+            itemsVerifiedCount = Number(cntRes.rows[0].cnt);
+            if (itemsVerifiedCount <= 0) {
+              await (supabase as any)
+                .from('briefings')
+                .update({ status: 'FAILED', updated_at: new Date().toISOString() })
+                .eq('id', briefingId);
+              return {
+                userId: params.userId,
+                type: params.type,
+                status: 'FAILED',
+                briefingId,
+                localDate,
+                periodStart,
+                periodEnd,
+                eventsCount: 0,
+                itemsVerifiedCount: 0,
+                recoveredFromStatus,
+                error: 'Falha de integridade: nenhum item persistido em public.briefing_items.',
+              };
+            }
+          }
+        } catch {}
+      } else {
+        try {
+          const { count: verifiedCount, error: verifyErr } = await (supabase as any)
+            .from('briefing_items')
+            .select('id', { count: 'exact', head: true })
+            .eq('briefing_id', briefingId);
+
+          if (verifyErr) {
+            await (supabase as any)
+              .from('briefings')
+              .update({ status: 'FAILED', updated_at: new Date().toISOString() })
+              .eq('id', briefingId);
+            return {
+              userId: params.userId,
+              type: params.type,
+              status: 'FAILED',
+              briefingId,
+              localDate,
+              periodStart,
+              periodEnd,
+              eventsCount: 0,
+              recoveredFromStatus,
+              error: sanitizeRunErrorMessage(
+                `Falha ao verificar integridade de briefing_items: ${verifyErr.message}`
+              ),
+            };
+          }
+          if (typeof verifiedCount === 'number') {
+            itemsVerifiedCount = verifiedCount;
+            if (verifiedCount <= 0) {
+              await (supabase as any)
+                .from('briefings')
+                .update({ status: 'FAILED', updated_at: new Date().toISOString() })
+                .eq('id', briefingId);
+              return {
+                userId: params.userId,
+                type: params.type,
+                status: 'FAILED',
+                briefingId,
+                localDate,
+                periodStart,
+                periodEnd,
+                eventsCount: 0,
+                itemsVerifiedCount: 0,
+                recoveredFromStatus,
+                error: 'Falha de integridade: nenhum item persistido em public.briefing_items.',
+              };
+            }
+          }
+        } catch {}
+      }
+
       // Etapa 4: Atualizar para READY
       const { error: readyErr } = await (supabase as any)
         .from('briefings')
@@ -1546,20 +2555,23 @@ export const briefingEngine = {
           periodStart,
           periodEnd,
           eventsCount: selectedEvents.length,
+          itemsVerifiedCount,
           recoveredFromStatus,
           error: sanitizeRunErrorMessage(`Itens salvos, mas falhou atualização para READY: ${readyErr.message}`),
         };
       }
 
-      // Etapa 5: Criar notificação BRIEFING_READY (respeitando preferência dailyBriefings)
-      const notifRes = await notificationEngine.createBriefingReadyNotification({
-        userId: params.userId,
-        briefingId,
-        briefingType: params.type,
-        title,
-        eventsCount: selectedEvents.length,
-      });
-      notifCreated = Boolean(notifRes.success && !notifRes.skipped);
+      // Etapa 5: Criar notificação BRIEFING_READY (somente quando canal in-app dailyBriefings estiver ativo)
+      if (inAppEnabled) {
+        const notifRes = await notificationEngine.createBriefingReadyNotification({
+          userId: params.userId,
+          briefingId,
+          briefingType: params.type,
+          title,
+          eventsCount: selectedEvents.length,
+        });
+        notifCreated = Boolean(notifRes.success && !notifRes.skipped);
+      }
     }
 
     // Etapas 6 & 7: Envio por e-mail somente se solicitado, opt-in ativo, não enviado antes e Resend operacional
@@ -1573,6 +2585,8 @@ export const briefingEngine = {
         periodStart,
         periodEnd,
         eventsCount: selectedEvents.length,
+        itemsVerifiedCount,
+        htmlLength: renderedEmailHtml.length,
         notificationCreated: notifCreated,
         emailSent: false,
         emailSkippedReason: 'DISABLED_OR_NO_EMAIL',
@@ -1590,6 +2604,8 @@ export const briefingEngine = {
         periodStart,
         periodEnd,
         eventsCount: selectedEvents.length,
+        itemsVerifiedCount,
+        htmlLength: renderedEmailHtml.length,
         notificationCreated: notifCreated,
         emailSent: false,
         emailSkippedReason: 'OPTED_OUT',
@@ -1597,7 +2613,6 @@ export const briefingEngine = {
       };
     }
 
-    // Proteção extra anti-reenvio + reconciliação de entrega já aceita em internal.briefing_email_deliveries
     try {
       const { data: sendCheck } = await (supabase as any)
         .from('briefings')
@@ -1614,6 +2629,7 @@ export const briefingEngine = {
           periodStart,
           periodEnd,
           eventsCount: selectedEvents.length,
+          itemsVerifiedCount,
           notificationCreated: notifCreated,
           emailSent: false,
           emailSkippedReason: 'ALREADY_SENT',
@@ -1639,6 +2655,7 @@ export const briefingEngine = {
         periodStart,
         periodEnd,
         eventsCount: selectedEvents.length,
+        itemsVerifiedCount,
         notificationCreated: notifCreated,
         emailSent: false,
         emailSkippedReason: 'ALREADY_SENT',
@@ -1660,6 +2677,8 @@ export const briefingEngine = {
         periodStart,
         periodEnd,
         eventsCount: selectedEvents.length,
+        itemsVerifiedCount,
+        htmlLength: renderedEmailHtml.length,
         notificationCreated: notifCreated,
         emailSent: false,
         emailSkippedReason: 'RESEND_UNCONFIGURED',
@@ -1681,20 +2700,17 @@ export const briefingEngine = {
       incrementAttempt: true,
     });
 
-    const html = renderBriefingEmailHtml({
-      title,
-      description,
-      type: params.type,
-      events: selectedEvents,
-    });
+    const plainTextLines = selectedEvents.map(
+      (ev, i) => `${i + 1}. ${ev.title}${ev.summary ? ` — ${ev.summary}` : ''}`
+    );
 
     const sendRes = await sendResendEmailWithRetry({
       apiKey,
       from,
       to: [resolvedEmail],
       subject: `FatosBR • ${title}`,
-      html,
-      text: `${title} — ${description}`,
+      html: renderedEmailHtml,
+      text: `${title}\n${description}\n\n${plainTextLines.join('\n')}`,
       idempotencyKey,
       fetchFn,
       retryDelayBaseMs: params.retryDelayBaseMs ?? 150,
@@ -1725,6 +2741,8 @@ export const briefingEngine = {
         periodStart,
         periodEnd,
         eventsCount: selectedEvents.length,
+        itemsVerifiedCount,
+        htmlLength: renderedEmailHtml.length,
         notificationCreated: notifCreated,
         emailSent: false,
         deliveryStatus: 'FAILED',
@@ -1733,7 +2751,6 @@ export const briefingEngine = {
       };
     }
 
-    // Resend aceitou (HTTP 2xx): registra imediatamente ACCEPTED em internal.briefing_email_deliveries
     await persistDeliveryRecord({
       briefingId,
       userId: params.userId,
@@ -1745,8 +2762,6 @@ export const briefingEngine = {
       lastHttpStatus: sendRes.statusCode,
     });
 
-    // Atualiza public.briefings para SENT apenas após 2xx; se o UPDATE no banco falhar agora,
-    // a tentativa permanece ACCEPTED em briefing_email_deliveries evitando reenvio duplicado.
     const nowIso = new Date().toISOString();
     const { error: sentUpdateErr } = await (supabase as any)
       .from('briefings')
@@ -1763,6 +2778,8 @@ export const briefingEngine = {
         periodStart,
         periodEnd,
         eventsCount: selectedEvents.length,
+        itemsVerifiedCount,
+        htmlLength: renderedEmailHtml.length,
         notificationCreated: notifCreated,
         emailSent: true,
         providerMessageId: sendRes.messageId,
@@ -1783,6 +2800,8 @@ export const briefingEngine = {
       periodStart,
       periodEnd,
       eventsCount: selectedEvents.length,
+      itemsVerifiedCount,
+      htmlLength: renderedEmailHtml.length,
       notificationCreated: notifCreated,
       emailSent: true,
       providerMessageId: sendRes.messageId,
@@ -1823,38 +2842,60 @@ export const briefingEngine = {
   },
 
   /**
-   * Executa um ciclo completo de geração para todos os usuários elegíveis,
-   * protegido por trava distribuída persistente fail-closed (internal.distributed_job_locks).
+   * Executa um ciclo completo de geração para usuários elegíveis (MORNING, EVENING ou AUTO multi-fuso),
+   * com proteção por trava distribuída persistente fail-closed, maxUsers, timeBudgetMs (<= 45s) e dryRun.
    */
   async runGenerationCycle(options: {
-    type: BriefingEditionType;
+    type: BriefingBatchType;
     sendEmail?: boolean;
+    dryRun?: boolean;
     referenceDate?: Date;
     respectScheduleWindow?: boolean;
+    maxUsers?: number;
+    timeBudgetMs?: number;
   }): Promise<{
     locked?: boolean;
     lockKey?: string;
+    dryRun?: boolean;
+    stoppedByTimeBudget?: boolean;
     eligibleUsers: number;
     ready: number;
     sent: number;
     skippedDuplicates: number;
     skippedNoEvents: number;
+    skippedDisabled: number;
     failed: number;
     results: GenerateBriefingResult[];
   }> {
     const startedMs = Date.now();
     const startedAt = new Date(startedMs).toISOString();
     const refDate = options.referenceDate || new Date();
+    const isDryRun = Boolean(options.dryRun);
+    const effectiveSendEmail = isDryRun ? false : Boolean(options.sendEmail);
     const brParts = getZonedDateParts(refDate, DEFAULT_BRIEFING_TIMEZONE);
-    const lockKey = `fatosbr:briefing:${options.type}:${brParts.localDate}`;
+    const lockScope =
+      options.type === 'AUTO'
+        ? `AUTO:${brParts.localDate}:${String(brParts.hour).padStart(2, '0')}`
+        : `${options.type}:${brParts.localDate}`;
+    const lockKey = `fatosbr:briefing:${lockScope}`;
+    const effectiveBudgetMs = Math.max(
+      1,
+      Math.min(MAX_BRIEFING_TIME_BUDGET_MS, Number(options.timeBudgetMs ?? 42_000) || 42_000)
+    );
+    const maxUsers =
+      options.maxUsers !== undefined && Number.isFinite(Number(options.maxUsers))
+        ? Math.max(1, Math.floor(Number(options.maxUsers)))
+        : undefined;
 
-    // Fail-closed: lança DistributedLockUnavailableError (HTTP 503) se o armazenamento de lock estiver indisponível
-    const lock = await acquireDistributedLeaseLock({
-      lockKey,
-      ttlMs: BRIEFING_LOCK_TTL_MS,
-      metadata: { type: options.type, localDate: brParts.localDate },
-      deps: getLockDepsFromEngine(),
-    });
+    // Em modo dryRun não adquire trava mutante nem grava no banco
+    const lock = isDryRun
+      ? { acquired: true, lockKey, release: async () => {} }
+      : await acquireDistributedLeaseLock({
+          lockKey,
+          ttlMs: BRIEFING_LOCK_TTL_MS,
+          metadata: { type: options.type, localDate: brParts.localDate },
+          deps: getLockDepsFromEngine(),
+        });
 
     if (!lock.acquired) {
       const lockedEntry = this.recordRunLog(
@@ -1870,10 +2911,12 @@ export const briefingEngine = {
           sent: 0,
           skippedDuplicates: 0,
           skippedNoEvents: 0,
+          skippedDisabled: 0,
           failed: 0,
           locked: true,
-          sendEmail: Boolean(options.sendEmail),
+          sendEmail: effectiveSendEmail,
           respectScheduleWindow: Boolean(options.respectScheduleWindow),
+          dryRun: isDryRun,
           error: `Ciclo concorrente bloqueado (${lock.lockKey}).`,
         },
         { skipDbPersist: true }
@@ -1882,43 +2925,130 @@ export const briefingEngine = {
       return {
         locked: true,
         lockKey: lock.lockKey,
+        dryRun: isDryRun,
+        stoppedByTimeBudget: false,
         eligibleUsers: 0,
         ready: 0,
         sent: 0,
         skippedDuplicates: 0,
         skippedNoEvents: 0,
+        skippedDisabled: 0,
         failed: 0,
         results: [],
       };
     }
 
     try {
-      const eligible = await this.listEligibleUsers(options.type, refDate, {
-        respectScheduleWindow: Boolean(options.respectScheduleWindow),
-      });
+      const { getServerSupabase: getSb } = getDeps();
+      const supabase = getSb();
+
+      type CycleTask = {
+        user: EligibleBriefingUser;
+        edition: BriefingEditionType;
+        rawSettings?: any;
+        accessDecision?: { allowed: boolean; reason?: string };
+      };
+
+      const tasks: CycleTask[] = [];
+      let skippedDisabled = 0;
+
+      if (options.type === 'AUTO') {
+        const { users: allMerged, rawSettingsByUser } = await loadMergedCandidateUsers(supabase);
+        if (allMerged.length > 0) {
+          const accessRes = await evaluateBriefingUsersAccess(
+            allMerged.map((u) => u.userId),
+            rawSettingsByUser,
+            refDate.getTime()
+          );
+          if (accessRes.error) {
+            throw new Error(`Falha ao validar acesso de usuários: ${accessRes.error}`);
+          }
+
+          for (const u of allMerged) {
+            const accessDecision = accessRes.decisions.get(u.userId);
+            if (accessDecision && !accessDecision.allowed) {
+              skippedDisabled++;
+              continue;
+            }
+            if (!u.weekendEdition && isWeekendInTimezone(refDate, u.timezone)) {
+              skippedDisabled++;
+              continue;
+            }
+
+            const editions: BriefingEditionType[] = ['MORNING', 'EVENING'];
+            for (const edition of editions) {
+              const editionEmailOn = edition === 'EVENING' ? u.eveningEnabled : u.morningEnabled;
+              if (!editionEmailOn && !u.inAppEnabled) continue;
+              if (options.respectScheduleWindow !== false && !isUserWithinScheduleWindow(u, edition, refDate)) {
+                continue;
+              }
+              tasks.push({
+                user: u,
+                edition,
+                rawSettings: rawSettingsByUser.get(u.userId),
+                accessDecision: accessDecision || { allowed: true },
+              });
+            }
+          }
+        }
+      } else {
+        const eligible = await this.listEligibleUsers(options.type, refDate, {
+          respectScheduleWindow: Boolean(options.respectScheduleWindow),
+        });
+        for (const u of eligible) {
+          tasks.push({
+            user: u,
+            edition: options.type,
+            accessDecision: { allowed: true },
+          });
+        }
+      }
+
+      const cappedTasks = maxUsers !== undefined ? tasks.slice(0, maxUsers) : tasks;
+
       const prefetchedEventPool =
-        eligible.length > 0
+        cappedTasks.length > 0
           ? await this.prefetchEventPool({ referenceDate: refDate }).catch(() => undefined)
           : undefined;
-      const results: GenerateBriefingResult[] = [];
 
+      const results: GenerateBriefingResult[] = [];
       let ready = 0;
       let sent = 0;
       let skippedDuplicates = 0;
       let skippedNoEvents = 0;
       let failed = 0;
+      let stoppedByTimeBudget = false;
 
-      for (const u of eligible) {
+      for (let i = 0; i < cappedTasks.length; i++) {
+        if (i > 0 && Date.now() - startedMs >= effectiveBudgetMs - 1500) {
+          stoppedByTimeBudget = true;
+          break;
+        }
+        const task = cappedTasks[i];
+        const u = task.user;
         const res = await this.generateForUser({
           userId: u.userId,
-          type: options.type,
+          type: task.edition,
           briefingEmail: u.email,
-          sendEmail: Boolean(options.sendEmail),
+          sendEmail: effectiveSendEmail,
+          dryRun: isDryRun,
           referenceDate: refDate,
           timezone: u.timezone,
           morningTime: u.morningTime,
           eveningTime: u.eveningTime,
           prefetchedEventPool,
+          prefetchedAccessDecision: task.accessDecision,
+          prefetchedSchedulePrefs: {
+            timezone: u.timezone,
+            morningTime: u.morningTime,
+            eveningTime: u.eveningTime,
+            morningEnabled: u.morningEnabled,
+            eveningEnabled: u.eveningEnabled,
+            inAppEnabled: u.inAppEnabled,
+            weekendEdition: u.weekendEdition,
+            briefingEmail: u.email,
+            rawSettings: task.rawSettings || null,
+          },
         });
         results.push(res);
 
@@ -1926,6 +3056,7 @@ export const briefingEngine = {
         else if (res.status === 'SENT') sent++;
         else if (res.status === 'SKIPPED_DUPLICATE') skippedDuplicates++;
         else if (res.status === 'SKIPPED_NO_EVENTS') skippedNoEvents++;
+        else if (res.status === 'SKIPPED_DISABLED') skippedDisabled++;
         else if (res.status === 'FAILED') failed++;
       }
 
@@ -1937,28 +3068,37 @@ export const briefingEngine = {
           startedAt,
           finishedAt: new Date().toISOString(),
           durationMs: Date.now() - startedMs,
-          eligibleUsers: eligible.length,
+          eligibleUsers: cappedTasks.length,
           ready,
           sent,
           skippedDuplicates,
           skippedNoEvents,
+          skippedDisabled,
           failed,
           locked: false,
-          sendEmail: Boolean(options.sendEmail),
+          sendEmail: effectiveSendEmail,
           respectScheduleWindow: Boolean(options.respectScheduleWindow),
+          dryRun: isDryRun,
+          stoppedByTimeBudget,
+          maxUsers,
         },
         { skipDbPersist: true }
       );
-      await persistJobRunToStore(successEntry);
+      if (!isDryRun) {
+        await persistJobRunToStore(successEntry);
+      }
 
       return {
         locked: false,
         lockKey: lock.lockKey,
-        eligibleUsers: eligible.length,
+        dryRun: isDryRun,
+        stoppedByTimeBudget,
+        eligibleUsers: cappedTasks.length,
         ready,
         sent,
         skippedDuplicates,
         skippedNoEvents,
+        skippedDisabled,
         failed,
         results,
       };
@@ -1976,15 +3116,19 @@ export const briefingEngine = {
           sent: 0,
           skippedDuplicates: 0,
           skippedNoEvents: 0,
+          skippedDisabled: 0,
           failed: 1,
           locked: false,
-          sendEmail: Boolean(options.sendEmail),
+          sendEmail: effectiveSendEmail,
           respectScheduleWindow: Boolean(options.respectScheduleWindow),
+          dryRun: isDryRun,
           error: err?.message || 'Erro no ciclo de geração.',
         },
         { skipDbPersist: true }
       );
-      await persistJobRunToStore(failedEntry);
+      if (!isDryRun) {
+        await persistJobRunToStore(failedEntry);
+      }
       throw err;
     } finally {
       await lock.release();

@@ -980,6 +980,50 @@ export const adminService = {
       };
     }
   },
+
+  /**
+   * Executa simulação segura (Dry-Run) do motor de briefings sem escrita no banco e sem envio de e-mail.
+   */
+  async runBriefingDryRun(options?: {
+    type?: 'AUTO' | 'MORNING' | 'EVENING';
+    respectSchedule?: boolean;
+    maxUsers?: number;
+  }): Promise<{
+    success: boolean;
+    result?: BriefingDryRunResultDto;
+    error?: string;
+  }> {
+    try {
+      const headers = await this.getAdminAuthHeaders();
+      const resp = await fetch('/api/notifications/generate-briefings', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          type: options?.type || 'AUTO',
+          dryRun: true,
+          sendEmail: false,
+          respectSchedule: Boolean(options?.respectSchedule),
+          maxUsers: options?.maxUsers || 25,
+        }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        return {
+          success: false,
+          error:
+            data?.message ||
+            data?.error ||
+            `Falha ao simular geração de briefings (HTTP ${resp.status}).`,
+        };
+      }
+      return { success: true, result: data as BriefingDryRunResultDto };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Erro de conexão ao simular geração de briefings.',
+      };
+    }
+  },
 };
 
 export interface OutboxStatsDto {
@@ -1148,6 +1192,36 @@ export function formatOutboxErrorMessage(rawError?: string | null): string {
   return raw;
 }
 
+export interface BriefingDryRunResultDto {
+  success: boolean;
+  mode: 'BATCH_CYCLE' | 'SINGLE_USER';
+  type: 'AUTO' | 'MORNING' | 'EVENING';
+  dryRun: boolean;
+  sendEmail: boolean;
+  respectScheduleWindow?: boolean;
+  localDate?: string;
+  runId?: string;
+  eligibleUsers?: number;
+  processed?: number;
+  ready?: number;
+  sent?: number;
+  skippedDuplicates?: number;
+  skippedNoEvents?: number;
+  skippedDisabled?: number;
+  failed?: number;
+  stoppedByTimeBudget?: boolean;
+  durationMs?: number;
+  results?: Array<{
+    userId: string;
+    type: 'MORNING' | 'EVENING';
+    localDate: string;
+    status: string;
+    eventsCount: number;
+    emailStatus?: string;
+    reason?: string;
+  }>;
+}
+
 export interface BriefingOpsSnapshotDto {
   generatedAt: string;
   environment: {
@@ -1156,6 +1230,7 @@ export interface BriefingOpsSnapshotDto {
     resendWebhookSecretConfigured?: boolean;
     cronSecretConfigured: boolean;
     cronBriefingsEnabledInVercel: boolean;
+    externalSchedulerConfigured?: boolean;
     outboxWorkerReady?: boolean;
     activeLocks: string[];
   };
@@ -1165,6 +1240,15 @@ export interface BriefingOpsSnapshotDto {
     byType: Record<'MORNING' | 'EVENING', number>;
     last24hTotal: number;
     last24hFailed: number;
+    averageDurationMs?: number;
+    lastRunAt?: string | null;
+    recentFailedBriefings?: Array<{
+      id: string;
+      type: string;
+      status: string;
+      localDate: string | null;
+      updatedAt: string | null;
+    }>;
   };
   notificationsSummary: {
     totalProcessed: number;
@@ -1175,6 +1259,8 @@ export interface BriefingOpsSnapshotDto {
   schedulesSummary: {
     eligibleMorningUsers: number;
     eligibleEveningUsers: number;
+    inAppMorningUsers?: number;
+    inAppEveningUsers?: number;
     weekendSubscribers: number;
     recipientsWithEmailCount: number;
     nextMorningRunUtc?: string;
@@ -1187,6 +1273,16 @@ export interface BriefingOpsSnapshotDto {
     failed: number;
     bounced: number;
     retrying: number;
+    recentFailedDeliveries?: Array<{
+      briefingId: string;
+      editionType: string;
+      status: string;
+      attemptCount: number;
+      lastHttpStatus: number | null;
+      lastError: string | null;
+      nextRetryAt: string | null;
+      updatedAt: string | null;
+    }>;
   };
   outboxSummary?: OutboxStatsDto;
   recentBriefings: Array<{
@@ -1202,7 +1298,7 @@ export interface BriefingOpsSnapshotDto {
   recentRunLogs: Array<{
     runId: string;
     mode: 'BATCH_CYCLE' | 'SINGLE_USER';
-    type: 'MORNING' | 'EVENING';
+    type: 'MORNING' | 'EVENING' | 'AUTO';
     localDate: string;
     startedAt: string;
     finishedAt: string;
@@ -1212,10 +1308,13 @@ export interface BriefingOpsSnapshotDto {
     sent: number;
     skippedDuplicates: number;
     skippedNoEvents: number;
+    skippedDisabled?: number;
     failed: number;
     locked: boolean;
     sendEmail: boolean;
     respectScheduleWindow: boolean;
+    dryRun?: boolean;
+    stoppedByTimeBudget?: boolean;
     error?: string;
   }>;
 }

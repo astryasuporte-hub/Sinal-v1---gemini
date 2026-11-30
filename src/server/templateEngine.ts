@@ -31,7 +31,10 @@ export interface BriefingEmailEvent {
   id: string;
   title: string;
   summary?: string;
+  whyItMatters?: string;
   category?: string;
+  sectionLabel?: string;
+  isFollowedMatch?: boolean;
   imageUrl?: string;
   relativeTime?: string;
   sources?: Array<{ name: string; domain?: string }>;
@@ -49,6 +52,7 @@ export interface EditorialBriefingOptions {
   events?: BriefingEmailEvent[];
   customTitle?: string;
   customSubtitle?: string;
+  includeFallbackDefaults?: boolean;
 }
 
 /**
@@ -123,21 +127,34 @@ const DEFAULT_SECONDARY_EVENTS: BriefingEmailEvent[] = [
 /**
  * Renderiza os 4 cards principais de acontecimentos (com foto, título, resumo e fontes)
  */
-export function renderFeaturedEventsHtml(eventsList: BriefingEmailEvent[], appUrl: string): string {
-  const eventsToRender = eventsList && eventsList.length > 0
+export function renderFeaturedEventsHtml(
+  eventsList: BriefingEmailEvent[],
+  appUrl: string,
+  includeFallbackDefaults = true
+): string {
+  const hasRealEvents = Array.isArray(eventsList) && eventsList.length > 0;
+  if (!hasRealEvents && !includeFallbackDefaults) {
+    return '';
+  }
+  const eventsToRender = hasRealEvents
     ? eventsList.slice(0, 4)
     : DEFAULT_FEATURED_EVENTS;
 
   return eventsToRender.map((item, idx) => {
     const safeAppUrl = sanitizeUrl(appUrl, 'https://app.fatosbr.com.br').replace(/\/+$/, '');
     const itemUrl = escapeHtml(`${safeAppUrl}/?event=${encodeURIComponent(item.id)}`);
+    const sectionPrefix = item.sectionLabel ? `${escapeHtml(item.sectionLabel.toUpperCase())} · ` : '';
     const category = escapeHtml((item.category || 'GERAL').toUpperCase());
+    const followBadge = item.isFollowedMatch ? ' · DO SEU INTERESSE' : '';
     const safeTitle = escapeHtml(item.title);
     const safeSummary = escapeHtml(item.summary || '');
+    const whyHtml = item.whyItMatters
+      ? `<div style="font-size: 11.5px; color: #cbd5e1; line-height: 1.42; margin-bottom: 8px;"><strong>Por que importa:</strong> ${escapeHtml(item.whyItMatters)}</div>`
+      : '';
     const sources = escapeHtml(
       item.sources && item.sources.length > 0
         ? item.sources.map(s => s.name).join(' · ')
-        : 'Imprensa verificada'
+        : 'Apuração FatosBR'
     );
     const extraSources = item.sourceCountText ? ` · ${escapeHtml(item.sourceCountText)}` : '';
     const defaultImg = DEFAULT_FEATURED_EVENTS[idx % DEFAULT_FEATURED_EVENTS.length].imageUrl || '';
@@ -155,16 +172,17 @@ export function renderFeaturedEventsHtml(eventsList: BriefingEmailEvent[], appUr
             </td>
             <td valign="middle" class="event-card-content-cell">
               <div style="font-size: 10.5px; font-weight: 700; color: #a1a1aa; letter-spacing: 1px; text-transform: uppercase; margin-bottom: 4px; font-family: -apple-system, BlinkMacSystemFont, monospace;">
-                <span style="color: #4ade80; margin-right: 4px;">●</span> ${category}
+                <span style="color: #4ade80; margin-right: 4px;">●</span> ${sectionPrefix}${category}${followBadge}
               </div>
               <div style="margin-bottom: 5px;">
                 <a href="${itemUrl}" target="_blank" style="color: #ffffff; text-decoration: none; font-size: 14.5px; font-weight: 700; line-height: 1.32; letter-spacing: -0.2px;">
                   ${safeTitle}
                 </a>
               </div>
-              <div style="font-size: 12px; color: #a1a1aa; line-height: 1.45; margin-bottom: 8px;">
+              <div style="font-size: 12px; color: #a1a1aa; line-height: 1.45; margin-bottom: 6px;">
                 ${safeSummary}
               </div>
+              ${whyHtml}
               <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%">
                 <tr>
                   <td valign="middle" style="font-size: 11px; color: #71717a;">
@@ -187,15 +205,26 @@ export function renderFeaturedEventsHtml(eventsList: BriefingEmailEvent[], appUr
 /**
  * Renderiza as linhas compactas de 'Outros Destaques'
  */
-export function renderSecondaryEventsHtml(eventsList: BriefingEmailEvent[], appUrl: string): string {
-  const secondaryList = eventsList && eventsList.length > 4
-    ? eventsList.slice(4, 8)
-    : DEFAULT_SECONDARY_EVENTS;
+export function renderSecondaryEventsHtml(
+  eventsList: BriefingEmailEvent[],
+  appUrl: string,
+  includeFallbackDefaults = true
+): string {
+  const hasRealEvents = Array.isArray(eventsList) && eventsList.length > 0;
+  const secondaryList = hasRealEvents
+    ? eventsList.slice(4, 10)
+    : includeFallbackDefaults
+      ? DEFAULT_SECONDARY_EVENTS
+      : [];
+
+  if (secondaryList.length === 0) {
+    return '';
+  }
 
   return secondaryList.map((row) => {
     const safeAppUrl = sanitizeUrl(appUrl, 'https://app.fatosbr.com.br').replace(/\/+$/, '');
     const itemUrl = escapeHtml(`${safeAppUrl}/?event=${encodeURIComponent(row.id)}`);
-    const category = escapeHtml((row.category || 'DESTAQUE').toUpperCase());
+    const category = escapeHtml((row.sectionLabel || row.category || 'DESTAQUE').toUpperCase());
     const safeTitle = escapeHtml(row.title);
     const relTime = escapeHtml(row.relativeTime || 'há pouco');
 
@@ -257,9 +286,11 @@ export function buildEditorialBriefingHtml(options: EditorialBriefingOptions = {
   const readingTime = options.readingTime || (isEvening ? '6 min de leitura' : '7 min de leitura');
   const globeImageUrl = `${appUrl}/assets/briefing-globe.svg`;
 
-  // Gera os cards e linhas a partir dos eventos reais
-  const featuredHtml = renderFeaturedEventsHtml(options.events || [], appUrl);
-  const secondaryHtml = renderSecondaryEventsHtml(options.events || [], appUrl);
+  // Gera os cards e linhas a partir dos eventos reais (sem fallback fictício quando events[] é informado)
+  const allowFallbackDefaults =
+    options.includeFallbackDefaults ?? (options.events === undefined);
+  const featuredHtml = renderFeaturedEventsHtml(options.events || [], appUrl, allowFallbackDefaults);
+  const secondaryHtml = renderSecondaryEventsHtml(options.events || [], appUrl, allowFallbackDefaults);
 
   const variables: Record<string, string> = {
     title: escapeHtml(`${brandName} • ${editionTitle} — ${dateFormatted}`),
@@ -281,7 +312,14 @@ export function buildEditorialBriefingHtml(options: EditorialBriefingOptions = {
     secondary_events_html: secondaryHtml
   };
 
-  return renderEmailTemplate('briefing', variables);
+  let rendered = renderEmailTemplate('briefing', variables);
+  if (!secondaryHtml) {
+    rendered = rendered.replace(
+      /<!--\s*=+\s*4\. OUTROS DESTAQUES\s*=+\s*-->[\s\S]*?(?=<!--\s*=+\s*5\. RODAPÉ\s*=+\s*-->)/i,
+      ''
+    );
+  }
+  return rendered;
 }
 
 /**

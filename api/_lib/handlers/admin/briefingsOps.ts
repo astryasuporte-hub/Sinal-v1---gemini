@@ -5,8 +5,8 @@
  * Protected Server-Side Endpoint: /api/admin/briefings-ops
  *
  * Fornece painel operacional consolidado e EXATO (sem amostragem truncada por .limit(100))
- * de Briefings, Agendamento Multi-Fuso, Outbox de Notificações, Resend Deliveries e Locks
- * para o Admin Center, sem exposição de e-mails ou PII.
+ * de Briefings, Agendamento Multi-Fuso (mesclando user_preferences + user_settings),
+ * Outbox de Notificações, Resend Deliveries e Locks para o Admin Center, sem PII.
  */
 
 import { sendJson, setCorsHeaders, getServerKeys } from '../../common.js';
@@ -34,6 +34,7 @@ export interface BriefingOpsSnapshot {
     resendWebhookSecretConfigured: boolean;
     cronSecretConfigured: boolean;
     cronBriefingsEnabledInVercel: boolean;
+    externalSchedulerConfigured: boolean;
     outboxWorkerReady?: boolean;
     activeLocks: string[];
   };
@@ -43,6 +44,15 @@ export interface BriefingOpsSnapshot {
     byType: Record<'MORNING' | 'EVENING', number>;
     last24hTotal: number;
     last24hFailed: number;
+    averageDurationMs: number;
+    lastRunAt: string | null;
+    recentFailedBriefings: Array<{
+      id: string;
+      type: string;
+      status: string;
+      localDate: string | null;
+      updatedAt: string | null;
+    }>;
   };
   notificationsSummary: {
     totalProcessed: number;
@@ -53,6 +63,8 @@ export interface BriefingOpsSnapshot {
   schedulesSummary: {
     eligibleMorningUsers: number;
     eligibleEveningUsers: number;
+    inAppMorningUsers: number;
+    inAppEveningUsers: number;
     weekendSubscribers: number;
     recipientsWithEmailCount: number;
     nextMorningRunUtc?: string;
@@ -65,6 +77,16 @@ export interface BriefingOpsSnapshot {
     failed: number;
     bounced: number;
     retrying: number;
+    recentFailedDeliveries: Array<{
+      briefingId: string;
+      editionType: string;
+      status: string;
+      attemptCount: number;
+      lastHttpStatus: number | null;
+      lastError: string | null;
+      nextRetryAt: string | null;
+      updatedAt: string | null;
+    }>;
   };
   outboxSummary: {
     pending: number;
@@ -196,7 +218,6 @@ export default async function handler(req: any, res: any) {
       } catch {}
     }
 
-    // Recentes (somente para listagem visual limitada a 20 linhas mascaradas — nunca usada para totais)
     let recentBriefingRows: any[] = [];
     let allBriefingsFallback: any[] = [];
     try {
@@ -213,6 +234,9 @@ export default async function handler(req: any, res: any) {
     let totalBriefings = 0;
     let last24hTotal = 0;
     let last24hFailed = 0;
+    let averageDurationMs = 0;
+    let lastRunAt: string | null = null;
+    let recentFailedBriefings: BriefingOpsSnapshot['briefingsSummary']['recentFailedBriefings'] = [];
 
     if (dbMetrics?.briefingsSummary && typeof dbMetrics.briefingsSummary.total === 'number') {
       const bm = dbMetrics.briefingsSummary;
@@ -227,8 +251,18 @@ export default async function handler(req: any, res: any) {
       byType.EVENING = Number(bm.evening || 0);
       last24hTotal = Number(bm.last24hTotal || 0);
       last24hFailed = Number(bm.last24hFailed || 0);
+      averageDurationMs = Number(bm.averageDurationMs || 0);
+      lastRunAt = bm.lastRunAt ? String(bm.lastRunAt) : null;
+      if (Array.isArray(bm.recentFailedBriefings)) {
+        recentFailedBriefings = bm.recentFailedBriefings.map((fb: any) => ({
+          id: String(fb.id),
+          type: String(fb.type || 'MORNING').toUpperCase(),
+          status: String(fb.status || 'FAILED').toUpperCase(),
+          localDate: fb.localDate ? String(fb.localDate) : null,
+          updatedAt: fb.updatedAt ? String(fb.updatedAt) : null,
+        }));
+      }
     } else {
-      // Fallback paginado / count exact sem truncamento em 100 linhas
       try {
         const { data } = await supabase
           .from('briefings')
@@ -278,9 +312,27 @@ export default async function handler(req: any, res: any) {
       byType.EVENING = cntEvening;
       last24hTotal = cnt24h;
       last24hFailed = cnt24hFailed;
+
+      const staleCutoffMs = Date.now() - 15 * 60 * 1000;
+      recentFailedBriefings = (allBriefingsFallback.length > 0 ? allBriefingsFallback : recentBriefingRows)
+        .filter((b) => {
+          const st = String(b.status || '').toUpperCase();
+          if (st === 'FAILED') return true;
+          if (st === 'GENERATING' && b.updated_at) {
+            return Date.parse(String(b.updated_at)) < staleCutoffMs;
+          }
+          return false;
+        })
+        .slice(0, 10)
+        .map((b) => ({
+          id: String(b.id),
+          type: String(b.type || 'MORNING').toUpperCase(),
+          status: String(b.status || 'FAILED').toUpperCase(),
+          localDate: b.local_date ? String(b.local_date) : null,
+          updatedAt: b.updated_at ? String(b.updated_at) : null,
+        }));
     }
 
-    // Notificações exactas (sem .limit(250))
     let totalProcessed = 0;
     let unreadTotal = 0;
     let briefingReadyCount = 0;
@@ -306,8 +358,11 @@ export default async function handler(req: any, res: any) {
       ]);
     }
 
+    // Schedules: mescla canônica de user_preferences + user_settings (mesma semântica do briefingEngine)
     let eligibleMorningUsers = 0;
     let eligibleEveningUsers = 0;
+    let inAppMorningUsers = 0;
+    let inAppEveningUsers = 0;
     let weekendSubscribers = 0;
     let recipientsWithEmailCount = 0;
     let nextMorningRunUtc: string | undefined;
@@ -315,18 +370,53 @@ export default async function handler(req: any, res: any) {
     const now = new Date();
 
     try {
-      const { data: prefRows } = await supabase
-        .from('user_preferences')
-        .select('id, email_morning_briefing, email_evening_briefing, weekend_edition, briefing_email, timezone, morning_time, evening_time');
+      const [prefRes, settingsRes] = await Promise.all([
+        supabase
+          .from('user_preferences')
+          .select('id, email_morning_briefing, email_evening_briefing, weekend_edition, briefing_email, timezone, morning_time, evening_time'),
+        supabase
+          .from('user_settings')
+          .select('user_id, email_morning_briefing, email_evening_briefing, weekend_edition, briefing_email, timezone, morning_time, evening_time, notification_settings'),
+      ]);
 
-      for (const p of prefRows || []) {
-        const tz = resolveTimezone(p.timezone || DEFAULT_BRIEFING_TIMEZONE);
-        const morningTime = normalizeScheduleTime(p.morning_time, DEFAULT_MORNING_TIME);
-        const eveningTime = normalizeScheduleTime(p.evening_time, DEFAULT_EVENING_TIME);
-        const weekendEdition = Boolean(p.weekend_edition);
+      const merged = new Map<string, any>();
+      for (const p of prefRes?.data || []) {
+        if (p?.id) merged.set(String(p.id), { ...p });
+      }
+      for (const s of settingsRes?.data || []) {
+        const uid = s?.user_id ? String(s.user_id) : '';
+        if (!uid) continue;
+        const prev = merged.get(uid) || {};
+        merged.set(uid, {
+          ...prev,
+          email_morning_briefing: prev.email_morning_briefing ?? s.email_morning_briefing,
+          email_evening_briefing: prev.email_evening_briefing ?? s.email_evening_briefing,
+          weekend_edition: prev.weekend_edition ?? s.weekend_edition,
+          briefing_email: prev.briefing_email || s.briefing_email,
+          timezone: prev.timezone ?? s.timezone,
+          morning_time: prev.morning_time ?? s.morning_time,
+          evening_time: prev.evening_time ?? s.evening_time,
+          notification_settings: s.notification_settings ?? prev.notification_settings,
+        });
+      }
 
-        if (p.email_morning_briefing !== false) {
+      for (const row of merged.values()) {
+        const tz = resolveTimezone(row.timezone || DEFAULT_BRIEFING_TIMEZONE);
+        const morningTime = normalizeScheduleTime(row.morning_time, DEFAULT_MORNING_TIME);
+        const eveningTime = normalizeScheduleTime(row.evening_time, DEFAULT_EVENING_TIME);
+        const weekendEdition = Boolean(row.weekend_edition);
+        const emailMorning = row.email_morning_briefing !== false;
+        const emailEvening = row.email_evening_briefing !== false;
+        const nsDaily =
+          row.notification_settings && typeof row.notification_settings === 'object'
+            ? row.notification_settings.dailyBriefings !== false
+            : true;
+
+        if (emailMorning) {
           eligibleMorningUsers++;
+        }
+        if (emailMorning || nsDaily) {
+          inAppMorningUsers++;
           const candidateM = computeNextUserBriefingAt(
             { timezone: tz, morningTime, eveningTime, weekendEdition },
             'MORNING',
@@ -334,8 +424,11 @@ export default async function handler(req: any, res: any) {
           );
           if (!nextMorningRunUtc || candidateM < nextMorningRunUtc) nextMorningRunUtc = candidateM;
         }
-        if (p.email_evening_briefing !== false) {
+        if (emailEvening) {
           eligibleEveningUsers++;
+        }
+        if (emailEvening || nsDaily) {
+          inAppEveningUsers++;
           const candidateE = computeNextUserBriefingAt(
             { timezone: tz, morningTime, eveningTime, weekendEdition },
             'EVENING',
@@ -344,13 +437,22 @@ export default async function handler(req: any, res: any) {
           if (!nextEveningRunUtc || candidateE < nextEveningRunUtc) nextEveningRunUtc = candidateE;
         }
         if (weekendEdition) weekendSubscribers++;
-        if (p.briefing_email && String(p.briefing_email).includes('@')) recipientsWithEmailCount++;
+        if (row.briefing_email && String(row.briefing_email).includes('@')) {
+          recipientsWithEmailCount++;
+        }
       }
     } catch {}
 
-    if (dbMetrics?.schedulesSummary && eligibleMorningUsers === 0 && eligibleEveningUsers === 0) {
+    if (
+      dbMetrics?.schedulesSummary &&
+      eligibleMorningUsers === 0 &&
+      eligibleEveningUsers === 0 &&
+      inAppMorningUsers === 0
+    ) {
       eligibleMorningUsers = Number(dbMetrics.schedulesSummary.eligibleMorningUsers || 0);
       eligibleEveningUsers = Number(dbMetrics.schedulesSummary.eligibleEveningUsers || 0);
+      inAppMorningUsers = Number(dbMetrics.schedulesSummary.inAppMorningUsers ?? eligibleMorningUsers);
+      inAppEveningUsers = Number(dbMetrics.schedulesSummary.inAppEveningUsers ?? eligibleEveningUsers);
       weekendSubscribers = Number(dbMetrics.schedulesSummary.weekendSubscribers || 0);
       recipientsWithEmailCount = Number(dbMetrics.schedulesSummary.recipientsWithEmailCount || 0);
     }
@@ -405,8 +507,37 @@ export default async function handler(req: any, res: any) {
       (a, b) => new Date(b.startedAt || 0).getTime() - new Date(a.startedAt || 0).getTime()
     );
 
+    if (averageDurationMs === 0 && mergedRunLogs.length > 0) {
+      const completedLogs = mergedRunLogs.filter((l) => !l.locked);
+      if (completedLogs.length > 0) {
+        averageDurationMs = Math.round(
+          completedLogs.reduce((acc, l) => acc + Number(l.durationMs || 0), 0) / completedLogs.length
+        );
+      }
+    }
+    if (!lastRunAt && mergedRunLogs.length > 0) {
+      lastRunAt = mergedRunLogs[0].startedAt || null;
+    }
+
     const rs = dbMetrics?.resendSummary || {};
     const os = dbMetrics?.outboxSummary || {};
+    const recentFailedDeliveries = Array.isArray(rs.recentFailedDeliveries)
+      ? rs.recentFailedDeliveries.map((fd: any) => ({
+          briefingId: String(fd.briefingId || ''),
+          editionType: String(fd.editionType || 'MORNING'),
+          status: String(fd.status || 'FAILED'),
+          attemptCount: Number(fd.attemptCount || 0),
+          lastHttpStatus: fd.lastHttpStatus !== null && fd.lastHttpStatus !== undefined ? Number(fd.lastHttpStatus) : null,
+          lastError: fd.lastError ? String(fd.lastError) : null,
+          nextRetryAt: fd.nextRetryAt ? String(fd.nextRetryAt) : null,
+          updatedAt: fd.updatedAt ? String(fd.updatedAt) : null,
+        }))
+      : [];
+
+    const cronConfigured = Boolean(process.env.CRON_SECRET && process.env.CRON_SECRET.trim());
+    const externalSchedulerConfigured = Boolean(
+      cronConfigured && process.env.BRIEFING_SCHEDULER_ENABLED === 'true'
+    );
 
     const snapshot: BriefingOpsSnapshot = {
       generatedAt: now.toISOString(),
@@ -416,9 +547,10 @@ export default async function handler(req: any, res: any) {
         resendWebhookSecretConfigured: Boolean(
           process.env.RESEND_WEBHOOK_SECRET && process.env.RESEND_WEBHOOK_SECRET.trim()
         ),
-        cronSecretConfigured: Boolean(process.env.CRON_SECRET && process.env.CRON_SECRET.trim()),
+        cronSecretConfigured: cronConfigured,
         cronBriefingsEnabledInVercel: false,
-        outboxWorkerReady: Boolean(process.env.CRON_SECRET && process.env.CRON_SECRET.trim()),
+        externalSchedulerConfigured,
+        outboxWorkerReady: cronConfigured,
         activeLocks: dbActiveLocks,
       },
       briefingsSummary: {
@@ -427,6 +559,9 @@ export default async function handler(req: any, res: any) {
         byType,
         last24hTotal,
         last24hFailed,
+        averageDurationMs,
+        lastRunAt,
+        recentFailedBriefings,
       },
       notificationsSummary: {
         totalProcessed,
@@ -437,6 +572,8 @@ export default async function handler(req: any, res: any) {
       schedulesSummary: {
         eligibleMorningUsers,
         eligibleEveningUsers,
+        inAppMorningUsers,
+        inAppEveningUsers,
         weekendSubscribers,
         recipientsWithEmailCount,
         nextMorningRunUtc,
@@ -449,6 +586,7 @@ export default async function handler(req: any, res: any) {
         failed: Number(rs.failed || 0),
         bounced: Number(rs.bounced || 0),
         retrying: Number(rs.retrying || 0),
+        recentFailedDeliveries,
       },
       outboxSummary: {
         pending: Number(os.pending || 0),

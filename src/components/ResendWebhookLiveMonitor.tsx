@@ -21,7 +21,7 @@ import {
   Trash2,
   Clock
 } from 'lucide-react';
-import { ResendWebhookItem } from '../services/resendService';
+import { resendService, ResendWebhookItem } from '../services/resendService';
 
 interface WebhookDataResponse {
   ok: boolean;
@@ -58,6 +58,8 @@ export const ResendWebhookLiveMonitor: React.FC<ResendWebhookLiveMonitorProps> =
   const [filterType, setFilterType] = useState<'all' | 'delivered' | 'opened' | 'clicked' | 'bounced'>('all');
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [isSimulating, setIsSimulating] = useState<string | null>(null);
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
+  const [webhookConfigured, setWebhookConfigured] = useState<boolean | null>(null);
 
   const webhookEndpoint = typeof window !== 'undefined'
     ? `${window.location.origin}/api/resend/webhook`
@@ -66,14 +68,29 @@ export const ResendWebhookLiveMonitor: React.FC<ResendWebhookLiveMonitorProps> =
   const fetchWebhookData = useCallback(async (isSilent = false) => {
     if (!isSilent) setIsLoading(true);
     try {
-      const res = await fetch('/api/resend/webhook');
+      const res = await resendService.getWebhookEvents();
       if (res.ok) {
-        const json: WebhookDataResponse = await res.json();
-        setData(json);
+        setErrorNotice(null);
+        if (typeof res.webhookConfigured === 'boolean') {
+          setWebhookConfigured(res.webhookConfigured);
+        }
+        setData({
+          ok: true,
+          provider: 'Resend',
+          counts: res.counts,
+          recentEvents: res.recentEvents
+        });
         setLastRefreshedAt(new Date());
+      } else {
+        setErrorNotice(
+          res.statusCode === 401 || res.statusCode === 403
+            ? 'Autenticação administrativa necessária para ler telemetria de webhooks (HTTP 401).'
+            : res.error || 'Falha ao consultar /api/resend/webhook.'
+        );
       }
     } catch (err) {
       console.warn('[ResendWebhookLiveMonitor] Erro ao consultar /api/resend/webhook:', err);
+      setErrorNotice('Falha de conexão ao consultar /api/resend/webhook.');
     } finally {
       if (!isSilent) setIsLoading(false);
     }
@@ -102,33 +119,25 @@ export const ResendWebhookLiveMonitor: React.FC<ResendWebhookLiveMonitorProps> =
     }
   };
 
-  // Simular evento de webhook diretamente no endpoint backend
+  // Simular evento de webhook respeitando a validação criptográfica Svix/HMAC no servidor
   const handleSimulateWebhook = async (type: 'delivered' | 'opened' | 'clicked' | 'bounced') => {
     setIsSimulating(type);
     try {
-      const testEmail = 'astryasuporte@gmail.com';
-      const payload = {
-        type: `email.${type}`,
-        created_at: new Date().toISOString(),
-        data: {
-          email_id: `em_sim_${Date.now().toString(36)}`,
-          to: [testEmail],
-          subject: 'FatosBR • Morning Briefing Executivo',
-          click: type === 'clicked' ? { link: 'https://fatosbr.app/noticia/selic-economia' } : undefined
-        }
-      };
-
-      const res = await fetch('/api/resend/webhook', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+      const res = await resendService.simulateWebhookEvent(type, {
+        subject: 'FatosBR • Morning Briefing Executivo'
       });
 
-      if (res.ok) {
+      if (res.success) {
         if (onShowToast) onShowToast(`Webhook '${type.toUpperCase()}' processado com sucesso!`);
         await fetchWebhookData(true);
+      } else if (res.statusCode === 401 || res.statusCode === 503) {
+        if (onShowToast) {
+          onShowToast(
+            `Simulação rejeitada pela validação Svix/HMAC do servidor: ${res.message || `HTTP ${res.statusCode}`}`
+          );
+        }
       } else {
-        if (onShowToast) onShowToast(`Falha ao registrar webhook: HTTP ${res.status}`);
+        if (onShowToast) onShowToast(`Falha ao registrar webhook: ${res.message || `HTTP ${res.statusCode || 'erro'}`}`);
       }
     } catch (err: any) {
       if (onShowToast) onShowToast(`Erro ao disparar webhook: ${err.message}`);
@@ -186,6 +195,17 @@ export const ResendWebhookLiveMonitor: React.FC<ResendWebhookLiveMonitorProps> =
 
         {/* Controles do Header */}
         <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
+          {webhookConfigured !== null && (
+            <span
+              className={`px-2 py-1 rounded-lg border text-[10px] font-mono ${
+                webhookConfigured
+                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                  : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+              }`}
+            >
+              {webhookConfigured ? 'SVIX HMAC OK' : 'SEM WEBHOOK SECRET'}
+            </span>
+          )}
           <button
             onClick={() => setIsAutoRefresh(!isAutoRefresh)}
             className={`px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
@@ -209,6 +229,13 @@ export const ResendWebhookLiveMonitor: React.FC<ResendWebhookLiveMonitorProps> =
           </button>
         </div>
       </div>
+
+      {errorNotice && (
+        <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-800/40 text-xs text-amber-200 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>{errorNotice}</span>
+        </div>
+      )}
 
       {/* 4 Cards de Métricas Principais (Entrega, Abertura, Cliques, Rejeições) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
