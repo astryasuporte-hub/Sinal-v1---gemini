@@ -25,6 +25,7 @@ import {
   adminService,
   BriefingDryRunResultDto,
   BriefingOpsSnapshotDto,
+  formatBriefingBlockedReason,
   formatOutboxErrorMessage,
   OutboxActionResultDto,
   OutboxOpsSnapshotDto
@@ -79,6 +80,8 @@ export const AdminBriefingOpsPanel: React.FC = () => {
   const [isRunningBriefingDryRun, setIsRunningBriefingDryRun] = useState(false);
   const [briefingDryRunError, setBriefingDryRunError] = useState<string | null>(null);
   const [briefingDryRunResult, setBriefingDryRunResult] = useState<BriefingDryRunResultDto | null>(null);
+  const [pilotConfirmOpen, setPilotConfirmOpen] = useState(false);
+  const [isRunningAdminPilot, setIsRunningAdminPilot] = useState(false);
 
   const handleRunBriefingDryRun = async () => {
     setIsRunningBriefingDryRun(true);
@@ -96,6 +99,24 @@ export const AdminBriefingOpsPanel: React.FC = () => {
       return;
     }
     setBriefingDryRunResult(res.result);
+  };
+
+  const handleRunAdminPilot = async () => {
+    setIsRunningAdminPilot(true);
+    setBriefingDryRunError(null);
+    const edition: 'MORNING' | 'EVENING' =
+      dryRunType === 'EVENING' ? 'EVENING' : 'MORNING';
+    const res = await adminService.runBriefingAdminPilot({ type: edition });
+    setIsRunningAdminPilot(false);
+    setPilotConfirmOpen(false);
+    if (!res.success || !res.result) {
+      setBriefingDryRunError(
+        formatOutboxErrorMessage(res.error || 'Falha ao executar piloto administrativo.')
+      );
+      return;
+    }
+    setBriefingDryRunResult(res.result);
+    void loadSnapshot();
   };
 
   const loadSnapshot = useCallback(async () => {
@@ -382,15 +403,57 @@ export const AdminBriefingOpsPanel: React.FC = () => {
 
                 <button
                   type="button"
-                  disabled={isRunningBriefingDryRun}
+                  disabled={isRunningBriefingDryRun || isRunningAdminPilot}
                   onClick={() => void handleRunBriefingDryRun()}
                   className="px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
                 >
                   <Eye className="w-3.5 h-3.5 text-sky-300" />
                   <span>{isRunningBriefingDryRun ? 'Simulando...' : 'Simular Geração (Dry-Run)'}</span>
                 </button>
+
+                <button
+                  type="button"
+                  disabled={isRunningBriefingDryRun || isRunningAdminPilot}
+                  onClick={() => setPilotConfirmOpen((v) => !v)}
+                  className="px-2.5 py-1.5 rounded-lg bg-[#141a2b] hover:bg-[#1b233a] border border-[#273454] text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+                >
+                  <Play className="w-3 h-3 text-emerald-400" />
+                  <span>Piloto Admin (1 conta)</span>
+                </button>
               </div>
             </div>
+
+            {pilotConfirmOpen && (
+              <div className="p-3 rounded-lg bg-emerald-950/25 border border-emerald-700/45 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="text-emerald-100 space-y-0.5">
+                  <div>
+                    Executar <strong>Piloto Controlado</strong> para <strong>apenas a sua conta administrativa autenticada</strong> (edição{' '}
+                    <strong>{dryRunType === 'EVENING' ? 'EVENING' : 'MORNING'}</strong>, com <code className="font-mono">sendEmail=false</code>)?
+                  </div>
+                  <div className="text-[11px] text-emerald-200/80">
+                    Nenhuma outra conta recebe notificações, nenhum e-mail é disparado e a outbox antiga permanece intocada.
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isRunningAdminPilot}
+                    onClick={() => setPilotConfirmOpen(false)}
+                    className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRunningAdminPilot}
+                    onClick={() => void handleRunAdminPilot()}
+                    className="px-3 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs cursor-pointer disabled:opacity-50"
+                  >
+                    {isRunningAdminPilot ? 'Gerando piloto...' : 'Confirmar Piloto Admin'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {briefingDryRunError && (
               <div className="p-2.5 rounded-lg bg-red-950/30 border border-red-800/50 text-xs text-red-200 flex items-center gap-2">
@@ -400,25 +463,138 @@ export const AdminBriefingOpsPanel: React.FC = () => {
             )}
 
             {briefingDryRunResult && (
-              <div className="p-3 rounded-lg bg-[#111625] border border-[#24304d] space-y-2 text-[11px] font-mono tabular-nums">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-zinc-200">
-                  <span>
-                    Dry-Run <strong>{briefingDryRunResult.type}</strong> · {briefingDryRunResult.localDate || 'fuso local'} ·{' '}
-                    {briefingDryRunResult.stoppedByTimeBudget ? 'PARADO POR TIME BUDGET (45s)' : 'CONCLUÍDO'}
-                  </span>
-                  <span className="text-zinc-400">
-                    {briefingDryRunResult.durationMs ?? 0}ms · sendEmail: {briefingDryRunResult.sendEmail ? 'sim' : 'bloqueado (dryRun)'}
+              <div className="p-3.5 rounded-xl bg-[#111625] border border-[#24304d] space-y-3 text-xs">
+                {/* Confirmação Explícita de Zero Efeitos Colaterais */}
+                <div
+                  className={`p-2.5 rounded-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] ${
+                    briefingDryRunResult.dryRun
+                      ? 'bg-sky-950/35 border-sky-700/45 text-sky-100'
+                      : 'bg-emerald-950/35 border-emerald-700/45 text-emerald-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck
+                      className={`w-4 h-4 shrink-0 ${
+                        briefingDryRunResult.dryRun ? 'text-sky-400' : 'text-emerald-400'
+                      }`}
+                    />
+                    <span>
+                      {briefingDryRunResult.dryRun
+                        ? 'Simulação concluída com segurança: nada foi gravado no banco e nenhum e-mail foi enviado.'
+                        : 'Piloto administrativo executado (sendEmail=false): edição gerada apenas para a conta admin autorizada, zero e-mails enviados.'}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[10px] opacity-80 shrink-0 tabular-nums">
+                    {briefingDryRunResult.type} · {briefingDryRunResult.localDate || 'fuso local'} ·{' '}
+                    {briefingDryRunResult.durationMs ?? 0}ms
                   </span>
                 </div>
-                <div className="flex flex-wrap gap-x-3 gap-y-1 text-zinc-300">
-                  <span>Elegíveis: {briefingDryRunResult.eligibleUsers ?? 0}</span>
-                  <span>Processados: {briefingDryRunResult.processed ?? 0}</span>
-                  <span className="text-emerald-300">Prontos: {briefingDryRunResult.ready ?? 0}</span>
-                  <span>Duplicatas: {briefingDryRunResult.skippedDuplicates ?? 0}</span>
-                  <span>Sem eventos: {briefingDryRunResult.skippedNoEvents ?? 0}</span>
-                  <span>Fora janela/desativado: {briefingDryRunResult.skippedDisabled ?? 0}</span>
-                  <span className="text-red-300">Falhas: {briefingDryRunResult.failed ?? 0}</span>
+
+                {/* Grade de Diagnóstico (7 Requisitos de Homologação) */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 font-mono tabular-nums">
+                  <div className="p-2.5 rounded-lg bg-[#0c111d] border border-[#1a2236]">
+                    <div className="text-[10px] text-zinc-400">Considerados</div>
+                    <div className="text-base font-bold text-white">
+                      {briefingDryRunResult.consideredUsers ?? briefingDryRunResult.eligibleUsers ?? 0}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      {briefingDryRunResult.mode === 'SINGLE_USER' ? 'conta admin' : 'contas analisadas'}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-lg bg-[#0c111d] border border-[#1a2236]">
+                    <div className="text-[10px] text-zinc-400">Elegíveis</div>
+                    <div className="text-base font-bold text-emerald-300">
+                      {briefingDryRunResult.eligibleUsers ?? 0}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      {briefingDryRunResult.stoppedByTimeBudget ? 'corte 45s' : 'aptos no ciclo'}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-lg bg-[#0c111d] border border-[#1a2236]">
+                    <div className="text-[10px] text-zinc-400">Bloqueados</div>
+                    <div className="text-base font-bold text-amber-300">
+                      {briefingDryRunResult.blockedUsers ?? 0}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">acesso/janela/canal</div>
+                  </div>
+
+                  <div className="p-2.5 rounded-lg bg-[#0c111d] border border-[#1a2236]">
+                    <div className="text-[10px] text-zinc-400">Acontecimentos</div>
+                    <div className="text-base font-bold text-sky-300">
+                      {briefingDryRunResult.selectedEventsCount ?? 0}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      pool real: {briefingDryRunResult.poolEventsCount ?? 0}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-lg bg-[#0c111d] border border-[#1a2236]">
+                    <div className="text-[10px] text-zinc-400">
+                      {briefingDryRunResult.dryRun ? 'Briefings a Gerar' : 'Briefings Gerados'}
+                    </div>
+                    <div className="text-base font-bold text-white">
+                      {(briefingDryRunResult.ready ?? 0) + (briefingDryRunResult.sent ?? 0)}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      dup: {briefingDryRunResult.skippedDuplicates ?? 0} · vazio: {briefingDryRunResult.skippedNoEvents ?? 0}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-lg bg-[#0c111d] border border-[#1a2236]">
+                    <div className="text-[10px] text-zinc-400">Falhas</div>
+                    <div
+                      className={`text-base font-bold ${
+                        (briefingDryRunResult.failed ?? 0) > 0 ? 'text-red-300' : 'text-emerald-300'
+                      }`}
+                    >
+                      {briefingDryRunResult.failed ?? 0}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      e-mails: {briefingDryRunResult.emailsDispatched ?? 0} · DB:{' '}
+                      {briefingDryRunResult.persisted ? 'gravado' : '0 escritas'}
+                    </div>
+                  </div>
                 </div>
+
+                {/* Motivos de Bloqueio (Sem PII) */}
+                {briefingDryRunResult.blockedReasons &&
+                  Object.keys(briefingDryRunResult.blockedReasons).length > 0 && (
+                    <div className="p-2.5 rounded-lg bg-[#0c111d] border border-[#1a2236] space-y-1.5">
+                      <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-400">
+                        Motivos de bloqueio/filtragem (sem PII)
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {Object.entries(briefingDryRunResult.blockedReasons).map(([reasonKey, count]) => (
+                          <span
+                            key={reasonKey}
+                            className="text-[11px] font-mono px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-200 tabular-nums"
+                          >
+                            {formatBriefingBlockedReason(reasonKey)}: <strong>{count}</strong>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                {/* Alerta de Falha de Execução */}
+                {(briefingDryRunResult.failed ?? 0) > 0 && (
+                  <div className="p-2.5 rounded-lg bg-red-950/30 border border-red-800/50 text-[11px] text-red-200 space-y-1">
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                      <span>
+                        {briefingDryRunResult.failed} execução(ões) falharam durante a simulação:
+                      </span>
+                    </div>
+                    {Array.isArray(briefingDryRunResult.failedErrors) &&
+                      briefingDryRunResult.failedErrors.map((errLine, idx) => (
+                        <div key={idx} className="font-mono text-[10px] text-red-300 break-words">
+                          {errLine}
+                        </div>
+                      ))}
+                  </div>
+                )}
               </div>
             )}
 

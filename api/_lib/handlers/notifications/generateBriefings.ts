@@ -10,7 +10,7 @@
  */
 
 import { sendJson, setCorsHeaders, readJsonBody } from '../../common.js';
-import { verifyAdminRequest } from '../../adminAuth.js';
+import { verifyAdminRequest, verifySupabaseAdminSession } from '../../adminAuth.js';
 import { safeCompare } from '../../crypto.js';
 import { isPostgresConfigured } from '../../postgres.js';
 import { enforceRateLimit, hasTestRateLimiterStore } from '../../rateLimiter.js';
@@ -24,6 +24,7 @@ import {
 
 interface GenerateBriefingsTestDeps {
   verifyAdminRequest: typeof verifyAdminRequest;
+  verifySupabaseAdminSession?: typeof verifySupabaseAdminSession;
   enforceRateLimit: typeof enforceRateLimit;
 }
 
@@ -63,21 +64,59 @@ function parseBoundedInt(
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
-async function isAuthorizedTrigger(req: any): Promise<boolean> {
+function maskUserId(rawId: unknown): string {
+  const s = String(rawId || '').trim();
+  if (!s) return 'usr_anon';
+  if (s.length <= 8) return `usr_${s.slice(0, 2)}…`;
+  return `usr_${s.slice(0, 4)}…${s.slice(-4)}`;
+}
+
+async function authorizeTrigger(req: any): Promise<{
+  authorized: boolean;
+  statusCode: 200 | 401 | 403;
+  source?: 'CRON_SECRET' | 'ADMIN_SECRET' | 'SUPABASE_ADMIN' | 'TEST_MOCK';
+  adminUserId?: string;
+}> {
   const authHeader = String(req?.headers?.authorization || '');
   if (!authHeader.startsWith('Bearer ')) {
-    return false;
+    return { authorized: false, statusCode: 401 };
   }
   const token = authHeader.slice(7).trim();
-  if (!token) return false;
+  if (!token) return { authorized: false, statusCode: 401 };
 
   const cronSecret = (process.env.CRON_SECRET || '').trim();
   if (cronSecret && safeCompare(token, cronSecret)) {
-    return true;
+    return { authorized: true, statusCode: 200, source: 'CRON_SECRET' };
   }
 
-  const verifyFn = testHandlerDeps?.verifyAdminRequest || verifyAdminRequest;
-  return verifyFn(req);
+  const adminSecret = (process.env.ADMIN_SECRET || '').trim();
+  if (adminSecret && safeCompare(token, adminSecret)) {
+    return { authorized: true, statusCode: 200, source: 'ADMIN_SECRET' };
+  }
+
+  if (testHandlerDeps?.verifyAdminRequest && !testHandlerDeps?.verifySupabaseAdminSession) {
+    const ok = await testHandlerDeps.verifyAdminRequest(req);
+    return ok
+      ? { authorized: true, statusCode: 200, source: 'TEST_MOCK' }
+      : { authorized: false, statusCode: 401 };
+  }
+
+  const verifySessionFn =
+    testHandlerDeps?.verifySupabaseAdminSession || verifySupabaseAdminSession;
+  const sessionRes = await verifySessionFn(req);
+  if (sessionRes.authorized) {
+    return {
+      authorized: true,
+      statusCode: 200,
+      source: 'SUPABASE_ADMIN',
+      adminUserId: sessionRes.userId,
+    };
+  }
+
+  return {
+    authorized: false,
+    statusCode: sessionRes.statusCode === 403 ? 403 : 401,
+  };
 }
 
 export default async function handler(req: any, res: any) {
@@ -109,12 +148,19 @@ export default async function handler(req: any, res: any) {
     if (!allowed) return;
   }
 
-  const authorized = await isAuthorizedTrigger(req);
-  if (!authorized) {
+  const auth = await authorizeTrigger(req);
+  if (!auth.authorized) {
+    if (auth.statusCode === 403) {
+      return sendJson(res, 403, {
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'Acesso negado: esta operação exige uma sessão de administrador autenticada.',
+      });
+    }
     return sendJson(res, 401, {
       success: false,
       error: 'UNAUTHORIZED',
-      message: 'Autenticação administrativa ou CRON_SECRET obrigatória para gerar briefings.',
+      message: 'Sessão administrativa expirada ou CRON_SECRET obrigatório para gerar briefings.',
     });
   }
 
@@ -160,10 +206,36 @@ export default async function handler(req: any, res: any) {
       45000
     );
 
-    const targetUserId = body?.userId ? String(body.userId).trim() : '';
+    const pilotSelf = parseBoolFlag(body?.pilotSelf, false);
+    const pilotAdminOnly = parseBoolFlag(body?.pilotAdminOnly, false);
+    const rawTargetUserId = body?.userId ? String(body.userId).trim() : '';
+    let targetUserId = rawTargetUserId;
+
+    if (pilotSelf || rawTargetUserId.toUpperCase() === 'SELF') {
+      if (!auth.adminUserId) {
+        return sendJson(res, 400, {
+          success: false,
+          error: 'PILOT_SELF_REQUIRES_ADMIN_SESSION',
+          message: 'O modo piloto SELF exige sessão administrativa Supabase autenticada.',
+        });
+      }
+      targetUserId = auth.adminUserId;
+    }
+
     const briefingEmail = body?.briefingEmail ? String(body.briefingEmail).trim() : undefined;
 
     if (targetUserId) {
+      if (pilotAdminOnly && auth.adminUserId && targetUserId !== auth.adminUserId) {
+        const accessMap = await briefingEngine.evaluateUsersAccess([targetUserId], referenceDate);
+        if (!accessMap.get(targetUserId)?.isAdmin) {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'PILOT_TARGET_NOT_ADMIN',
+            message: 'Modo piloto restrito exclusivamente a contas administrativas autorizadas.',
+          });
+        }
+      }
+
       const singleType: BriefingEditionType =
         requestedType === 'AUTO' ? inferredEdition : requestedType;
       const startedMs = Date.now();
@@ -174,37 +246,68 @@ export default async function handler(req: any, res: any) {
         briefingEmail,
         sendEmail,
         dryRun,
+        respectScheduleWindow,
         referenceDate,
       });
 
-      briefingEngine.recordRunLog({
-        mode: 'SINGLE_USER',
-        type: singleType,
-        localDate: result.localDate || defaultBrParts.localDate,
-        startedAt,
-        finishedAt: new Date().toISOString(),
-        durationMs: Date.now() - startedMs,
-        eligibleUsers: 1,
-        ready: result.status === 'READY' ? 1 : 0,
-        sent: result.status === 'SENT' ? 1 : 0,
-        skippedDuplicates: result.status === 'SKIPPED_DUPLICATE' ? 1 : 0,
-        skippedNoEvents: result.status === 'SKIPPED_NO_EVENTS' ? 1 : 0,
-        skippedDisabled: result.status === 'SKIPPED_DISABLED' ? 1 : 0,
-        failed: result.status === 'FAILED' ? 1 : 0,
-        locked: false,
-        sendEmail,
-        respectScheduleWindow,
-        dryRun,
-        error: result.error || result.emailError,
-      });
+      const durationMs = Date.now() - startedMs;
 
+      // Quando dryRun=true, NÃO persiste log de execução em internal.briefing_job_runs
+      if (!dryRun) {
+        briefingEngine.recordRunLog({
+          mode: 'SINGLE_USER',
+          type: singleType,
+          localDate: result.localDate || defaultBrParts.localDate,
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          durationMs,
+          eligibleUsers: result.status === 'SKIPPED_DISABLED' ? 0 : 1,
+          ready: result.status === 'READY' ? 1 : 0,
+          sent: result.status === 'SENT' ? 1 : 0,
+          skippedDuplicates: result.status === 'SKIPPED_DUPLICATE' ? 1 : 0,
+          skippedNoEvents: result.status === 'SKIPPED_NO_EVENTS' ? 1 : 0,
+          skippedDisabled: result.status === 'SKIPPED_DISABLED' ? 1 : 0,
+          failed: result.status === 'FAILED' ? 1 : 0,
+          locked: false,
+          sendEmail,
+          respectScheduleWindow,
+          dryRun: false,
+          error: result.error || result.emailError,
+        });
+      }
+
+      const isBlocked = result.status === 'SKIPPED_DISABLED';
+      const blockedReason = result.accessBlockedReason || 'ACCESS_BLOCKED';
       const statusCode = result.status === 'FAILED' ? 500 : 200;
+
       return sendJson(res, statusCode, {
         success: result.status !== 'FAILED',
         mode: 'SINGLE_USER',
         type: singleType,
         dryRun,
         sendEmail,
+        respectScheduleWindow,
+        localDate: result.localDate || defaultBrParts.localDate,
+        durationMs,
+        consideredUsers: 1,
+        eligibleUsers: isBlocked ? 0 : 1,
+        blockedUsers: isBlocked ? 1 : 0,
+        blockedReasons: isBlocked ? { [blockedReason]: 1 } : {},
+        poolEventsCount: result.eventsCount || 0,
+        selectedEventsCount: result.eventsCount || 0,
+        processed: 1,
+        ready: result.status === 'READY' ? 1 : 0,
+        sent: result.status === 'SENT' ? 1 : 0,
+        skippedDuplicates: result.status === 'SKIPPED_DUPLICATE' ? 1 : 0,
+        skippedNoEvents: result.status === 'SKIPPED_NO_EVENTS' ? 1 : 0,
+        skippedDisabled: isBlocked ? 1 : 0,
+        failed: result.status === 'FAILED' ? 1 : 0,
+        failedErrors:
+          result.status === 'FAILED' && (result.error || result.emailError)
+            ? [String(result.error || result.emailError)]
+            : [],
+        persisted: !dryRun && (result.status === 'READY' || result.status === 'SENT'),
+        emailsDispatched: !dryRun && result.emailSent ? 1 : 0,
         result,
       });
     }
@@ -227,9 +330,18 @@ export default async function handler(req: any, res: any) {
         mode: 'BATCH_CYCLE',
         type: requestedType,
         dryRun,
+        persisted: false,
+        emailsDispatched: 0,
         lockKey: cycleSummary.lockKey,
       });
     }
+
+    const sanitizedResults = cycleSummary.results.map(
+      ({ selectedEvents: _omitEvents, userId, ...rest }) => ({
+        ...rest,
+        userId: maskUserId(userId),
+      })
+    );
 
     return sendJson(res, 200, {
       success: true,
@@ -239,6 +351,9 @@ export default async function handler(req: any, res: any) {
       sendEmail,
       respectScheduleWindow,
       ...cycleSummary,
+      persisted: !dryRun,
+      emailsDispatched: dryRun ? 0 : cycleSummary.emailsDispatched,
+      results: sanitizedResults,
     });
   } catch (err: any) {
     if (err?.code === 'LOCK_STORE_UNAVAILABLE' || err?.statusCode === 503) {

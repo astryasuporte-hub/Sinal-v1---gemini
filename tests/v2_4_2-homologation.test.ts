@@ -548,8 +548,15 @@ async function runV242HomologationSuite() {
         ('ent-fazenda', 'Equipe Econômica', 'equipe economica')`
     );
 
-    // Segunda-feira 2026-11-23 às 11:00 UTC (08:00 BRT)
-    const refMondayMorning = new Date('2026-11-23T11:00:00.000Z');
+    // Referência dinâmica ancorada às 11:00 UTC (08:00 BRT) do dia corrente (ou anterior se < 11:00 UTC)
+    // para que histPublishedAt permaneça sempre dentro da janela máxima de recuperação (168h) da outbox.
+    const nowRef = new Date();
+    const refMondayMorning = new Date(
+      Date.UTC(nowRef.getUTCFullYear(), nowRef.getUTCMonth(), nowRef.getUTCDate(), 11, 0, 0, 0)
+    );
+    if (refMondayMorning.getTime() > nowRef.getTime()) {
+      refMondayMorning.setUTCDate(refMondayMorning.getUTCDate() - 1);
+    }
     const histPublishedAt = new Date(refMondayMorning.getTime() - 2 * 3600_000).toISOString();
 
     await db.query(
@@ -1020,16 +1027,18 @@ async function runV242HomologationSuite() {
       retryDelayBaseMs: 1,
     });
 
+    const eveningPublishedAt = new Date(refMondayMorning.getTime() + 9.5 * 3600_000).toISOString();
+    const refEveningDate = new Date(refMondayMorning.getTime() + 12 * 3600_000); // 20:00 BRT do mesmo dia
     await db.query(
       `INSERT INTO public.events (id, title, summary, why_it_matters, relevance_score, status, published_at)
        VALUES ('hist-evt-eve', 'Banco Central publica ata com projeções atualizadas do Copom', 'Ata traz cenário de juros para 2027.', 'Direciona curva futura.', 91, 'CONFIRMED', $1)`,
-      ['2026-11-23T20:30:00.000Z']
+      [eveningPublishedAt]
     );
     const eveningA = await briefingEngine.generateForUser({
       userId: USER_A,
       type: 'EVENING',
       sendEmail: true,
-      referenceDate: new Date('2026-11-23T23:00:00.000Z'), // 20:00 BRT
+      referenceDate: refEveningDate, // 20:00 BRT
       retryDelayBaseMs: 1,
     });
     // Briefing #4 de email (para testar 4o evento webhook email.failed posteriormente)
@@ -1037,7 +1046,7 @@ async function runV242HomologationSuite() {
       userId: USER_B,
       type: 'EVENING',
       sendEmail: true,
-      referenceDate: new Date('2026-11-23T23:00:00.000Z'),
+      referenceDate: refEveningDate,
       retryDelayBaseMs: 1,
     });
 

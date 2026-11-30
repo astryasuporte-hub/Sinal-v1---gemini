@@ -603,7 +603,16 @@ export const adminService = {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (isSupabaseConfigured) {
       try {
-        const { data: { session } } = await supabase.auth.getSession();
+        let { data: { session } } = await supabase.auth.getSession();
+        const expiresSoon =
+          typeof session?.expires_at === 'number' &&
+          session.expires_at * 1000 <= Date.now() + 60_000;
+        if (!session?.access_token || expiresSoon) {
+          const refreshed = await supabase.auth.refreshSession().catch(() => null);
+          if (refreshed?.data?.session?.access_token) {
+            session = refreshed.data.session;
+          }
+        }
         if (session?.access_token) {
           headers['Authorization'] = `Bearer ${session.access_token}`;
         }
@@ -988,6 +997,7 @@ export const adminService = {
     type?: 'AUTO' | 'MORNING' | 'EVENING';
     respectSchedule?: boolean;
     maxUsers?: number;
+    pilotSelf?: boolean;
   }): Promise<{
     success: boolean;
     result?: BriefingDryRunResultDto;
@@ -995,6 +1005,12 @@ export const adminService = {
   }> {
     try {
       const headers = await this.getAdminAuthHeaders();
+      if (!headers.Authorization) {
+        return {
+          success: false,
+          error: 'UNAUTHORIZED: Sessão administrativa ausente ou expirada. Faça login novamente.',
+        };
+      }
       const resp = await fetch('/api/notifications/generate-briefings', {
         method: 'POST',
         headers,
@@ -1004,6 +1020,7 @@ export const adminService = {
           sendEmail: false,
           respectSchedule: Boolean(options?.respectSchedule),
           maxUsers: options?.maxUsers || 25,
+          ...(options?.pilotSelf ? { userId: 'SELF', pilotSelf: true, pilotAdminOnly: true } : {}),
         }),
       });
       const data = await resp.json().catch(() => null);
@@ -1021,6 +1038,56 @@ export const adminService = {
       return {
         success: false,
         error: err?.message || 'Erro de conexão ao simular geração de briefings.',
+      };
+    }
+  },
+
+  /**
+   * Executa geração controlada de UMA única edição para a própria conta administrativa autenticada (sendEmail=false).
+   */
+  async runBriefingAdminPilot(options?: {
+    type?: 'MORNING' | 'EVENING';
+  }): Promise<{
+    success: boolean;
+    result?: BriefingDryRunResultDto;
+    error?: string;
+  }> {
+    try {
+      const headers = await this.getAdminAuthHeaders();
+      if (!headers.Authorization) {
+        return {
+          success: false,
+          error: 'UNAUTHORIZED: Sessão administrativa ausente ou expirada. Faça login novamente.',
+        };
+      }
+      const resp = await fetch('/api/notifications/generate-briefings', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          userId: 'SELF',
+          pilotSelf: true,
+          pilotAdminOnly: true,
+          type: options?.type || 'MORNING',
+          dryRun: false,
+          sendEmail: false,
+          respectSchedule: false,
+        }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        return {
+          success: false,
+          error:
+            data?.message ||
+            data?.error ||
+            `Falha ao executar piloto administrativo (HTTP ${resp.status}).`,
+        };
+      }
+      return { success: true, result: data as BriefingDryRunResultDto };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Erro de conexão ao executar piloto administrativo.',
       };
     }
   },
@@ -1192,6 +1259,20 @@ export function formatOutboxErrorMessage(rawError?: string | null): string {
   return raw;
 }
 
+export function formatBriefingBlockedReason(reasonCode: string): string {
+  const code = String(reasonCode || '').trim().toUpperCase();
+  if (!code) return 'Inelegível';
+  if (code === 'OUTSIDE_SCHEDULE_WINDOW') return 'Fora da janela de horário local';
+  if (code === 'WEEKEND_DISABLED') return 'Fim de semana desativado';
+  if (code === 'ALL_CHANNELS_DISABLED') return 'Canais in-app e e-mail desligados';
+  if (code === 'NOTIFICATIONS_PAUSED') return 'Notificações pausadas temporariamente';
+  if (code.startsWith('SUBSCRIPTION_')) {
+    return `Assinatura/trial (${code.replace('SUBSCRIPTION_', '').toLowerCase()})`;
+  }
+  if (code.startsWith('ACCOUNT_')) return 'Conta bloqueada, suspensa ou inativa';
+  return code;
+}
+
 export interface BriefingDryRunResultDto {
   success: boolean;
   mode: 'BATCH_CYCLE' | 'SINGLE_USER';
@@ -1201,7 +1282,13 @@ export interface BriefingDryRunResultDto {
   respectScheduleWindow?: boolean;
   localDate?: string;
   runId?: string;
+  consideredUsers?: number;
   eligibleUsers?: number;
+  eligibleTotalUsers?: number;
+  blockedUsers?: number;
+  blockedReasons?: Record<string, number>;
+  poolEventsCount?: number;
+  selectedEventsCount?: number;
   processed?: number;
   ready?: number;
   sent?: number;
@@ -1209,8 +1296,22 @@ export interface BriefingDryRunResultDto {
   skippedNoEvents?: number;
   skippedDisabled?: number;
   failed?: number;
+  failedErrors?: string[];
+  persisted?: boolean;
+  emailsDispatched?: number;
   stoppedByTimeBudget?: boolean;
   durationMs?: number;
+  result?: {
+    briefingId?: string;
+    type?: 'MORNING' | 'EVENING';
+    localDate?: string;
+    status?: string;
+    eventsCount?: number;
+    notificationCreated?: boolean;
+    emailSent?: boolean;
+    emailSkippedReason?: string;
+    accessBlockedReason?: string;
+  };
   results?: Array<{
     userId: string;
     type: 'MORNING' | 'EVENING';

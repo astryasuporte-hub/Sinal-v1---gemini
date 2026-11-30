@@ -1009,12 +1009,13 @@ async function runV252Suite() {
   // ============================================================================
   console.log('\n📋 Cenários 12 e 13: Recuperação de Slots Travados/Falhos e Verificação de briefing_items');
   const winRecovery = getBriefingPeriodWindow('EVENING', refWeekdayMorning, { timezone: 'America/Sao_Paulo' });
+  const staleUpdatedAt = new Date(refWeekdayMorning.getTime() - 25 * 60 * 1000).toISOString();
   await db.query(
     `INSERT INTO public.briefings
       (id, user_id, type, local_date, title, status, period_start, period_end, scheduled_for, updated_at)
      VALUES
-      ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', $1, 'EVENING', $2, 'Travado', 'GENERATING', $3, $4, $4, NOW() - INTERVAL '25 minutes')`,
-    [USER_SP, winRecovery.localDate, winRecovery.periodStart, winRecovery.periodEnd]
+      ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', $1, 'EVENING', $2, 'Travado', 'GENERATING', $3, $4, $4, $5)`,
+    [USER_SP, winRecovery.localDate, winRecovery.periodStart, winRecovery.periodEnd, staleUpdatedAt]
   );
 
   const recovered = await briefingEngine.generateForUser({

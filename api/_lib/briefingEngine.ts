@@ -114,6 +114,7 @@ export interface GenerateBriefingResult {
   periodEnd?: string;
   eventsCount: number;
   itemsVerifiedCount?: number;
+  selectedEventIds?: string[];
   selectedEvents?: BriefingEventCandidate[];
   htmlLength?: number;
   notificationCreated?: boolean;
@@ -701,6 +702,9 @@ async function persistDeliveryRecord(params: {
 }
 
 async function persistJobRunToStore(entry: BriefingRunLogEntry): Promise<void> {
+  if (entry.dryRun) {
+    return;
+  }
   const d = getDeps();
   const fallbackEdition: BriefingEditionType =
     entry.type === 'EVENING' || entry.type === 'MORNING'
@@ -1337,10 +1341,13 @@ async function queryEventsWithColumnFallback(
 
   let lastRes: any = { data: [], error: null };
   for (const cols of columnSets) {
-    const res = await (supabase as any)
-      .from('events')
-      .select(cols)
-      .gte('published_at', cutoffIso)
+    const baseQuery = (supabase as any).from('events').select(cols);
+    const filteredQuery =
+      cols.includes('updated_at') && typeof baseQuery?.or === 'function'
+        ? baseQuery.or(`published_at.gte.${cutoffIso},updated_at.gte.${cutoffIso}`)
+        : baseQuery.gte('published_at', cutoffIso);
+
+    const res = await filteredQuery
       .order('relevance_score', { ascending: false })
       .order('published_at', { ascending: false })
       .limit(limit);
@@ -1350,6 +1357,7 @@ async function queryEventsWithColumnFallback(
     }
     lastRes = res;
   }
+
   return lastRes;
 }
 
@@ -1398,12 +1406,24 @@ export const briefingEngine = {
   async listEligibleUsers(
     type: BriefingEditionType,
     referenceDate = new Date(),
-    options?: { respectScheduleWindow?: boolean }
+    options?: {
+      respectScheduleWindow?: boolean;
+      diagnosticsOut?: {
+        consideredUsers: number;
+        blockedUsers: number;
+        blockedReasons: Record<string, number>;
+      };
+    }
   ): Promise<EligibleBriefingUser[]> {
     const { getServerSupabase: getSb } = getDeps();
     const supabase = getSb();
 
     const { users: allMerged, rawSettingsByUser } = await loadMergedCandidateUsers(supabase);
+    if (options?.diagnosticsOut) {
+      options.diagnosticsOut.consideredUsers = allMerged.length;
+      options.diagnosticsOut.blockedUsers = 0;
+      options.diagnosticsOut.blockedReasons = {};
+    }
     if (allMerged.length === 0) return [];
 
     const accessRes = await evaluateBriefingUsersAccess(
@@ -1415,27 +1435,46 @@ export const briefingEngine = {
       throw new Error(`Falha ao validar acesso de usuários: ${accessRes.error}`);
     }
 
+    const recordBlocked = (reason: string) => {
+      if (!options?.diagnosticsOut) return;
+      options.diagnosticsOut.blockedUsers += 1;
+      options.diagnosticsOut.blockedReasons[reason] =
+        (options.diagnosticsOut.blockedReasons[reason] || 0) + 1;
+    };
+
     const eligible: EligibleBriefingUser[] = [];
     for (const u of allMerged) {
-      const editionEmailEnabled = type === 'EVENING' ? u.eveningEnabled : u.morningEnabled;
-      // Permite usuários com in-app ativo mesmo quando opt-out de e-mail (para briefings in-app);
-      // porém mantém o contrato onde email_morning/evening_briefing=false só pula se não usar email ou ambos desativados.
-      if (!editionEmailEnabled) continue;
-      if (!u.weekendEdition && isWeekendInTimezone(referenceDate, u.timezone)) continue;
-
       const accessDecision = accessRes.decisions.get(u.userId);
-      if (accessDecision && !accessDecision.allowed) continue;
+      if (accessDecision && !accessDecision.allowed) {
+        recordBlocked(accessDecision.reason || 'ACCESS_BLOCKED');
+        continue;
+      }
+
+      const editionEmailEnabled = type === 'EVENING' ? u.eveningEnabled : u.morningEnabled;
+      // Permite usuários com leitura in-app ativa (dailyBriefings=true) mesmo com opt-out de e-mail;
+      // somente ignora quando AMBOS os canais (e-mail da edição e in-app) estão desativados.
+      if (!editionEmailEnabled && !u.inAppEnabled) {
+        recordBlocked('ALL_CHANNELS_DISABLED');
+        continue;
+      }
+
+      if (!u.weekendEdition && isWeekendInTimezone(referenceDate, u.timezone)) {
+        recordBlocked('WEEKEND_DISABLED');
+        continue;
+      }
 
       if (
         options?.respectScheduleWindow &&
         !isUserWithinScheduleWindow(u, type, referenceDate)
       ) {
+        recordBlocked('OUTSIDE_SCHEDULE_WINDOW');
         continue;
       }
 
       eligible.push({
         ...u,
         accessAllowed: true,
+        accessReason: accessDecision?.isAdmin ? 'ADMIN_EXEMPT' : undefined,
       });
     }
 
@@ -2239,6 +2278,7 @@ export const briefingEngine = {
     });
 
     // Modo Dry-Run: retorna exatamente o plano de geração sem escrever no banco nem enviar e-mail
+    const selectedEventIds = selectedEvents.map((ev) => ev.id);
     if (isDryRun) {
       const hasResendKey = Boolean(getKeys().RESEND);
       const wouldSendEmail = Boolean(params.sendEmail && resolvedEmail && userEditionOptIn && hasResendKey);
@@ -2251,6 +2291,7 @@ export const briefingEngine = {
         periodStart,
         periodEnd,
         eventsCount: selectedEvents.length,
+        selectedEventIds,
         selectedEvents,
         htmlLength: renderedEmailHtml.length,
         notificationCreated: false,
@@ -2585,6 +2626,7 @@ export const briefingEngine = {
         periodStart,
         periodEnd,
         eventsCount: selectedEvents.length,
+        selectedEventIds,
         itemsVerifiedCount,
         htmlLength: renderedEmailHtml.length,
         notificationCreated: notifCreated,
@@ -2604,6 +2646,7 @@ export const briefingEngine = {
         periodStart,
         periodEnd,
         eventsCount: selectedEvents.length,
+        selectedEventIds,
         itemsVerifiedCount,
         htmlLength: renderedEmailHtml.length,
         notificationCreated: notifCreated,
@@ -2629,6 +2672,7 @@ export const briefingEngine = {
           periodStart,
           periodEnd,
           eventsCount: selectedEvents.length,
+          selectedEventIds,
           itemsVerifiedCount,
           notificationCreated: notifCreated,
           emailSent: false,
@@ -2655,6 +2699,7 @@ export const briefingEngine = {
         periodStart,
         periodEnd,
         eventsCount: selectedEvents.length,
+        selectedEventIds,
         itemsVerifiedCount,
         notificationCreated: notifCreated,
         emailSent: false,
@@ -2677,6 +2722,7 @@ export const briefingEngine = {
         periodStart,
         periodEnd,
         eventsCount: selectedEvents.length,
+        selectedEventIds,
         itemsVerifiedCount,
         htmlLength: renderedEmailHtml.length,
         notificationCreated: notifCreated,
@@ -2800,6 +2846,7 @@ export const briefingEngine = {
       periodStart,
       periodEnd,
       eventsCount: selectedEvents.length,
+      selectedEventIds,
       itemsVerifiedCount,
       htmlLength: renderedEmailHtml.length,
       notificationCreated: notifCreated,
@@ -2823,7 +2870,7 @@ export const briefingEngine = {
     if (recentRunLogs.length > MAX_RUN_LOGS) {
       recentRunLogs.length = MAX_RUN_LOGS;
     }
-    if (!options?.skipDbPersist) {
+    if (!options?.skipDbPersist && !entry.dryRun) {
       void persistJobRunToStore(fullEntry);
     }
     return fullEntry;
@@ -2857,14 +2904,26 @@ export const briefingEngine = {
     locked?: boolean;
     lockKey?: string;
     dryRun?: boolean;
+    localDate?: string;
+    durationMs: number;
     stoppedByTimeBudget?: boolean;
+    consideredUsers: number;
     eligibleUsers: number;
+    eligibleTotalUsers?: number;
+    blockedUsers: number;
+    blockedReasons: Record<string, number>;
+    poolEventsCount: number;
+    selectedEventsCount: number;
+    processed: number;
     ready: number;
     sent: number;
     skippedDuplicates: number;
     skippedNoEvents: number;
     skippedDisabled: number;
     failed: number;
+    failedErrors: string[];
+    persisted: boolean;
+    emailsDispatched: number;
     results: GenerateBriefingResult[];
   }> {
     const startedMs = Date.now();
@@ -2898,6 +2957,7 @@ export const briefingEngine = {
         });
 
     if (!lock.acquired) {
+      const durationMs = Date.now() - startedMs;
       const lockedEntry = this.recordRunLog(
         {
           mode: 'BATCH_CYCLE',
@@ -2905,7 +2965,7 @@ export const briefingEngine = {
           localDate: brParts.localDate,
           startedAt,
           finishedAt: new Date().toISOString(),
-          durationMs: Date.now() - startedMs,
+          durationMs,
           eligibleUsers: 0,
           ready: 0,
           sent: 0,
@@ -2921,19 +2981,33 @@ export const briefingEngine = {
         },
         { skipDbPersist: true }
       );
-      await persistJobRunToStore(lockedEntry);
+      if (!isDryRun) {
+        await persistJobRunToStore(lockedEntry);
+      }
       return {
         locked: true,
         lockKey: lock.lockKey,
         dryRun: isDryRun,
+        localDate: brParts.localDate,
+        durationMs,
         stoppedByTimeBudget: false,
+        consideredUsers: 0,
         eligibleUsers: 0,
+        eligibleTotalUsers: 0,
+        blockedUsers: 0,
+        blockedReasons: {},
+        poolEventsCount: 0,
+        selectedEventsCount: 0,
+        processed: 0,
         ready: 0,
         sent: 0,
         skippedDuplicates: 0,
         skippedNoEvents: 0,
         skippedDisabled: 0,
         failed: 0,
+        failedErrors: [],
+        persisted: false,
+        emailsDispatched: 0,
         results: [],
       };
     }
@@ -2950,10 +3024,18 @@ export const briefingEngine = {
       };
 
       const tasks: CycleTask[] = [];
+      let consideredUsers = 0;
+      let blockedUsers = 0;
+      const blockedReasons: Record<string, number> = {};
+      const addBlockedReason = (reason: string) => {
+        blockedUsers += 1;
+        blockedReasons[reason] = (blockedReasons[reason] || 0) + 1;
+      };
       let skippedDisabled = 0;
 
       if (options.type === 'AUTO') {
         const { users: allMerged, rawSettingsByUser } = await loadMergedCandidateUsers(supabase);
+        consideredUsers = allMerged.length;
         if (allMerged.length > 0) {
           const accessRes = await evaluateBriefingUsersAccess(
             allMerged.map((u) => u.userId),
@@ -2967,18 +3049,25 @@ export const briefingEngine = {
           for (const u of allMerged) {
             const accessDecision = accessRes.decisions.get(u.userId);
             if (accessDecision && !accessDecision.allowed) {
+              addBlockedReason(accessDecision.reason || 'ACCESS_BLOCKED');
               skippedDisabled++;
               continue;
             }
             if (!u.weekendEdition && isWeekendInTimezone(refDate, u.timezone)) {
+              addBlockedReason('WEEKEND_DISABLED');
               skippedDisabled++;
               continue;
             }
 
+            let queuedForUser = 0;
+            let disabledEditions = 0;
             const editions: BriefingEditionType[] = ['MORNING', 'EVENING'];
             for (const edition of editions) {
               const editionEmailOn = edition === 'EVENING' ? u.eveningEnabled : u.morningEnabled;
-              if (!editionEmailOn && !u.inAppEnabled) continue;
+              if (!editionEmailOn && !u.inAppEnabled) {
+                disabledEditions++;
+                continue;
+              }
               if (options.respectScheduleWindow !== false && !isUserWithinScheduleWindow(u, edition, refDate)) {
                 continue;
               }
@@ -2988,13 +3077,32 @@ export const briefingEngine = {
                 rawSettings: rawSettingsByUser.get(u.userId),
                 accessDecision: accessDecision || { allowed: true },
               });
+              queuedForUser++;
+            }
+
+            if (queuedForUser === 0) {
+              addBlockedReason(
+                disabledEditions === editions.length ? 'ALL_CHANNELS_DISABLED' : 'OUTSIDE_SCHEDULE_WINDOW'
+              );
+              skippedDisabled++;
             }
           }
         }
       } else {
+        const listDiag = {
+          consideredUsers: 0,
+          blockedUsers: 0,
+          blockedReasons: {} as Record<string, number>,
+        };
         const eligible = await this.listEligibleUsers(options.type, refDate, {
           respectScheduleWindow: Boolean(options.respectScheduleWindow),
+          diagnosticsOut: listDiag,
         });
+        consideredUsers = Math.max(listDiag.consideredUsers, eligible.length + listDiag.blockedUsers);
+        blockedUsers = listDiag.blockedUsers;
+        Object.assign(blockedReasons, listDiag.blockedReasons);
+        skippedDisabled += listDiag.blockedUsers;
+
         for (const u of eligible) {
           tasks.push({
             user: u,
@@ -3007,16 +3115,20 @@ export const briefingEngine = {
       const cappedTasks = maxUsers !== undefined ? tasks.slice(0, maxUsers) : tasks;
 
       const prefetchedEventPool =
-        cappedTasks.length > 0
+        cappedTasks.length > 0 || isDryRun
           ? await this.prefetchEventPool({ referenceDate: refDate }).catch(() => undefined)
           : undefined;
+      const poolEventsCount = prefetchedEventPool?.candidates.length ?? 0;
 
       const results: GenerateBriefingResult[] = [];
+      const uniqueSelectedEventIds = new Set<string>();
+      const failedErrorsSet = new Set<string>();
       let ready = 0;
       let sent = 0;
       let skippedDuplicates = 0;
       let skippedNoEvents = 0;
       let failed = 0;
+      let emailsDispatched = 0;
       let stoppedByTimeBudget = false;
 
       for (let i = 0; i < cappedTasks.length; i++) {
@@ -3052,14 +3164,32 @@ export const briefingEngine = {
         });
         results.push(res);
 
+        if (Array.isArray(res.selectedEventIds)) {
+          for (const eid of res.selectedEventIds) {
+            if (eid) uniqueSelectedEventIds.add(eid);
+          }
+        }
+        if (!isDryRun && res.emailSent) {
+          emailsDispatched++;
+        }
+
         if (res.status === 'READY') ready++;
         else if (res.status === 'SENT') sent++;
         else if (res.status === 'SKIPPED_DUPLICATE') skippedDuplicates++;
         else if (res.status === 'SKIPPED_NO_EVENTS') skippedNoEvents++;
-        else if (res.status === 'SKIPPED_DISABLED') skippedDisabled++;
-        else if (res.status === 'FAILED') failed++;
+        else if (res.status === 'SKIPPED_DISABLED') {
+          skippedDisabled++;
+          addBlockedReason(res.accessBlockedReason || 'ACCESS_BLOCKED');
+        } else if (res.status === 'FAILED') {
+          failed++;
+          const safeErr = sanitizeRunErrorMessage(res.error || res.emailError || 'Erro de execução.');
+          if (safeErr && failedErrorsSet.size < 5) {
+            failedErrorsSet.add(safeErr);
+          }
+        }
       }
 
+      const durationMs = Date.now() - startedMs;
       const successEntry = this.recordRunLog(
         {
           mode: 'BATCH_CYCLE',
@@ -3067,7 +3197,7 @@ export const briefingEngine = {
           localDate: brParts.localDate,
           startedAt,
           finishedAt: new Date().toISOString(),
-          durationMs: Date.now() - startedMs,
+          durationMs,
           eligibleUsers: cappedTasks.length,
           ready,
           sent,
@@ -3092,14 +3222,26 @@ export const briefingEngine = {
         locked: false,
         lockKey: lock.lockKey,
         dryRun: isDryRun,
+        localDate: brParts.localDate,
+        durationMs,
         stoppedByTimeBudget,
+        consideredUsers,
         eligibleUsers: cappedTasks.length,
+        eligibleTotalUsers: tasks.length,
+        blockedUsers,
+        blockedReasons,
+        poolEventsCount,
+        selectedEventsCount: uniqueSelectedEventIds.size,
+        processed: results.length,
         ready,
         sent,
         skippedDuplicates,
         skippedNoEvents,
         skippedDisabled,
         failed,
+        failedErrors: Array.from(failedErrorsSet),
+        persisted: !isDryRun,
+        emailsDispatched: isDryRun ? 0 : emailsDispatched,
         results,
       };
     } catch (err: any) {
