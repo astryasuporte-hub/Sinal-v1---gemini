@@ -1181,46 +1181,53 @@ async function runV252Suite() {
   );
 
   // 409 Lock contention em lote não-dryRun
-  setBriefingEngineTestDeps({
-    isPostgresConfigured: () => true,
-    executeSql: (async (sql: string, params: any[] = []) => {
-      if (sql.includes('acquire_distributed_job_lock')) {
-        return { rows: [{ result: { acquired: false, owner: 'other-worker' } }] };
-      }
-      return executeSql(sql, params);
-    }) as any,
-    getServerSupabase: () => sb as any,
-    getServerKeys: mockGetServerKeys,
-    fetchFn: mockFetchFn,
-  });
-  const req409: any = {
-    method: 'POST',
-    url: '/api/notifications/generate-briefings',
-    headers: { authorization: 'Bearer test_v252_cron_secret_123' },
-    body: { type: 'MORNING', dryRun: false, referenceDate: refWeekdayMorning.toISOString() },
-  };
-  const res409 = createMockRes();
-  await generateBriefingsHandler(req409, res409);
-  assert(
-    res409.statusCode === 409,
-    'Contenção de lock distribuído retorna HTTP 409 BRIEFING_CYCLE_ALREADY_RUNNING',
-    `status=${res409.statusCode}`
-  );
+  const prevAutoV252 = process.env.BRIEFING_AUTOMATION_ENABLED;
+  process.env.BRIEFING_AUTOMATION_ENABLED = 'true';
+  try {
+    setBriefingEngineTestDeps({
+      isPostgresConfigured: () => true,
+      executeSql: (async (sql: string, params: any[] = []) => {
+        if (sql.includes('acquire_distributed_job_lock')) {
+          return { rows: [{ result: { acquired: false, owner: 'other-worker' } }] };
+        }
+        return executeSql(sql, params);
+      }) as any,
+      getServerSupabase: () => sb as any,
+      getServerKeys: mockGetServerKeys,
+      fetchFn: mockFetchFn,
+    });
+    const req409: any = {
+      method: 'POST',
+      url: '/api/notifications/generate-briefings',
+      headers: { authorization: 'Bearer test_v252_cron_secret_123' },
+      body: { type: 'MORNING', dryRun: false, referenceDate: refWeekdayMorning.toISOString() },
+    };
+    const res409 = createMockRes();
+    await generateBriefingsHandler(req409, res409);
+    assert(
+      res409.statusCode === 409,
+      'Contenção de lock distribuído retorna HTTP 409 BRIEFING_CYCLE_ALREADY_RUNNING',
+      `status=${res409.statusCode}`
+    );
 
-  // 503 Lock store unavailable (fail-closed)
-  setBriefingEngineTestDeps({
-    isPostgresConfigured: () => false,
-    getServerSupabase: () => null as any,
-    getServerKeys: mockGetServerKeys,
-    fetchFn: mockFetchFn,
-  });
-  const res503 = createMockRes();
-  await generateBriefingsHandler(req409, res503);
-  assert(
-    res503.statusCode === 503,
-    'Indisponibilidade do armazenamento de lock retorna HTTP 503 BRIEFING_LOCK_STORE_UNAVAILABLE',
-    `status=${res503.statusCode}`
-  );
+    // 503 Lock store unavailable (fail-closed)
+    setBriefingEngineTestDeps({
+      isPostgresConfigured: () => false,
+      getServerSupabase: () => null as any,
+      getServerKeys: mockGetServerKeys,
+      fetchFn: mockFetchFn,
+    });
+    const res503 = createMockRes();
+    await generateBriefingsHandler(req409, res503);
+    assert(
+      res503.statusCode === 503,
+      'Indisponibilidade do armazenamento de lock retorna HTTP 503 BRIEFING_LOCK_STORE_UNAVAILABLE',
+      `status=${res503.statusCode}`
+    );
+  } finally {
+    if (prevAutoV252 === undefined) delete process.env.BRIEFING_AUTOMATION_ENABLED;
+    else process.env.BRIEFING_AUTOMATION_ENABLED = prevAutoV252;
+  }
 
   // Restaura deps do engine, lock & handler
   setBriefingEngineTestDeps({

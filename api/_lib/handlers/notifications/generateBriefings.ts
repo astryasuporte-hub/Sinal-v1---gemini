@@ -19,7 +19,11 @@ import {
   BriefingBatchType,
   BriefingEditionType,
   DEFAULT_BRIEFING_TIMEZONE,
+  DEFAULT_MISSED_RECOVERY_MAX_AGE_HOURS,
   getZonedDateParts,
+  isBriefingAutomationEnabled,
+  isBriefingEmailDispatchEnabled,
+  MAX_MISSED_RECOVERY_MAX_AGE_HOURS,
 } from '../../briefingEngine.js';
 
 interface GenerateBriefingsTestDeps {
@@ -44,24 +48,31 @@ function normalizeEditionOrAuto(raw: any): BriefingBatchType | null {
   return null;
 }
 
-function parseBoolFlag(raw: unknown, defaultValue: boolean): boolean {
-  if (raw === undefined || raw === null || raw === '') return defaultValue;
-  if (typeof raw === 'boolean') return raw;
+function parseStrictBoolFlag(
+  raw: unknown,
+  defaultValue: boolean
+): { value: boolean; valid: boolean } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { value: defaultValue, valid: true };
+  }
+  if (typeof raw === 'boolean') {
+    return { value: raw, valid: true };
+  }
   const s = String(raw).trim().toLowerCase();
-  if (s === 'true' || s === '1' || s === 'yes') return true;
-  if (s === 'false' || s === '0' || s === 'no') return false;
-  return defaultValue;
+  if (s === 'true' || s === '1' || s === 'yes') return { value: true, valid: true };
+  if (s === 'false' || s === '0' || s === 'no') return { value: false, valid: true };
+  return { value: defaultValue, valid: false };
 }
 
 function parseBoundedInt(
   raw: unknown,
   min: number,
   max: number
-): number | undefined {
-  if (raw === undefined || raw === null || raw === '') return undefined;
+): { value: number | undefined; valid: boolean } {
+  if (raw === undefined || raw === null || raw === '') return { value: undefined, valid: true };
   const n = Number(raw);
-  if (!Number.isFinite(n)) return undefined;
-  return Math.max(min, Math.min(max, Math.floor(n)));
+  if (!Number.isFinite(n) || n < 1) return { value: undefined, valid: false };
+  return { value: Math.max(min, Math.min(max, Math.floor(n))), valid: true };
 }
 
 function maskUserId(rawId: unknown): string {
@@ -184,30 +195,121 @@ export default async function handler(req: any, res: any) {
 
     const defaultBrParts = getZonedDateParts(referenceDate, DEFAULT_BRIEFING_TIMEZONE);
     const inferredEdition: BriefingEditionType = defaultBrParts.hour >= 17 ? 'EVENING' : 'MORNING';
-    const explicitType = normalizeEditionOrAuto(body?.type ?? urlObj.searchParams.get('type'));
+    const rawType = body?.type ?? urlObj.searchParams.get('type');
+    const explicitType = normalizeEditionOrAuto(rawType);
+    if (rawType !== undefined && rawType !== null && String(rawType).trim() !== '' && !explicitType) {
+      return sendJson(res, 400, {
+        success: false,
+        error: 'INVALID_BRIEFING_TYPE',
+        message: 'Tipo de edição inválido. Utilize AUTO, MORNING ou EVENING.',
+      });
+    }
     const requestedType: BriefingBatchType = explicitType || inferredEdition;
 
-    const dryRun = parseBoolFlag(body?.dryRun ?? urlObj.searchParams.get('dryRun'), false);
-    const sendEmail = dryRun
-      ? false
-      : parseBoolFlag(body?.sendEmail ?? urlObj.searchParams.get('sendEmail'), false);
-    const respectScheduleWindow = parseBoolFlag(
+    // Padrão seguro fail-closed: dryRun=true e sendEmail=false quando omitidos
+    const dryRunParsed = parseStrictBoolFlag(
+      body?.dryRun ?? urlObj.searchParams.get('dryRun'),
+      true
+    );
+    const sendEmailParsed = parseStrictBoolFlag(
+      body?.sendEmail ?? urlObj.searchParams.get('sendEmail'),
+      false
+    );
+    const respectScheduleParsed = parseStrictBoolFlag(
       body?.respectSchedule ?? urlObj.searchParams.get('respectSchedule'),
       false
     );
-    const maxUsers = parseBoundedInt(
+    const pilotSelfParsed = parseStrictBoolFlag(body?.pilotSelf, false);
+    const pilotAdminOnlyParsed = parseStrictBoolFlag(body?.pilotAdminOnly, false);
+
+    if (
+      !dryRunParsed.valid ||
+      !sendEmailParsed.valid ||
+      !respectScheduleParsed.valid ||
+      !pilotSelfParsed.valid ||
+      !pilotAdminOnlyParsed.valid
+    ) {
+      return sendJson(res, 400, {
+        success: false,
+        error: 'INVALID_BOOLEAN_FLAG',
+        message: 'Parâmetro booleano inválido (dryRun, sendEmail ou respectSchedule).',
+      });
+    }
+
+    const dryRun = dryRunParsed.value;
+    const requestedSendEmail = sendEmailParsed.value;
+    const respectScheduleWindow = respectScheduleParsed.value;
+    const pilotSelf = pilotSelfParsed.value;
+    const pilotAdminOnly = pilotAdminOnlyParsed.value;
+
+    const automationEnabled = isBriefingAutomationEnabled();
+    const emailDispatchEnabled = isBriefingEmailDispatchEnabled();
+    const emailBlockedByFlag = !dryRun && requestedSendEmail && !emailDispatchEnabled;
+    const effectiveSendEmail = dryRun ? false : requestedSendEmail && emailDispatchEnabled;
+
+    const maxUsersParsed = parseBoundedInt(
       body?.maxUsers ?? urlObj.searchParams.get('maxUsers'),
       1,
       500
     );
-    const timeBudgetMs = parseBoundedInt(
+    const timeBudgetParsed = parseBoundedInt(
       body?.timeBudgetMs ?? urlObj.searchParams.get('timeBudgetMs'),
       2000,
       45000
     );
+    if (!maxUsersParsed.valid || !timeBudgetParsed.valid) {
+      return sendJson(res, 400, {
+        success: false,
+        error: 'INVALID_NUMERIC_PARAM',
+        message: 'Parâmetro numérico inválido (maxUsers ou timeBudgetMs).',
+      });
+    }
+    const maxUsers = maxUsersParsed.value;
+    const timeBudgetMs = timeBudgetParsed.value;
 
-    const pilotSelf = parseBoolFlag(body?.pilotSelf, false);
-    const pilotAdminOnly = parseBoolFlag(body?.pilotAdminOnly, false);
+    const rawCursor = body?.cursor ?? urlObj.searchParams.get('cursor');
+    const cursor = rawCursor ? String(rawCursor).trim().slice(0, 128) : null;
+
+    const rawTrigger =
+      body?.triggerSource ??
+      urlObj.searchParams.get('triggerSource') ??
+      req?.headers?.['x-trigger-source'];
+    const triggerSource = rawTrigger
+      ? String(rawTrigger)
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Z0-9_]/g, '_')
+          .slice(0, 40)
+      : auth.source === 'CRON_SECRET'
+        ? 'SCHEDULER_TRIGGER'
+        : auth.source === 'SUPABASE_ADMIN'
+          ? 'ADMIN_PANEL'
+          : 'MANUAL_API';
+
+    const recoverMissedParsed = parseStrictBoolFlag(
+      body?.recoverMissed ??
+        body?.recoverMissedEditions ??
+        urlObj.searchParams.get('recoverMissed'),
+      requestedType === 'AUTO'
+    );
+    const useCheckpointParsed = parseStrictBoolFlag(
+      body?.useCheckpoint ?? urlObj.searchParams.get('useCheckpoint'),
+      triggerSource === 'GITHUB_ACTIONS'
+    );
+    const recoveryHoursParsed = parseBoundedInt(
+      body?.missedRecoveryMaxAgeHours ?? urlObj.searchParams.get('missedRecoveryMaxAgeHours'),
+      6,
+      MAX_MISSED_RECOVERY_MAX_AGE_HOURS
+    );
+
+    if (!recoverMissedParsed.valid || !useCheckpointParsed.valid || !recoveryHoursParsed.valid) {
+      return sendJson(res, 400, {
+        success: false,
+        error: 'INVALID_SCHEDULER_PARAM',
+        message: 'Parâmetros de recuperação ou checkpoint inválidos.',
+      });
+    }
+
     const rawTargetUserId = body?.userId ? String(body.userId).trim() : '';
     let targetUserId = rawTargetUserId;
 
@@ -244,10 +346,12 @@ export default async function handler(req: any, res: any) {
         userId: targetUserId,
         type: singleType,
         briefingEmail,
-        sendEmail,
+        sendEmail: effectiveSendEmail,
         dryRun,
         respectScheduleWindow,
         referenceDate,
+        enforceEmailServerFlag: true,
+        emailRequestedBlockedByFlag: emailBlockedByFlag,
       });
 
       const durationMs = Date.now() - startedMs;
@@ -269,9 +373,10 @@ export default async function handler(req: any, res: any) {
           skippedDisabled: result.status === 'SKIPPED_DISABLED' ? 1 : 0,
           failed: result.status === 'FAILED' ? 1 : 0,
           locked: false,
-          sendEmail,
+          sendEmail: effectiveSendEmail,
           respectScheduleWindow,
           dryRun: false,
+          triggerSource: pilotSelf ? 'PILOT_SELF' : triggerSource,
           error: result.error || result.emailError,
         });
       }
@@ -285,7 +390,10 @@ export default async function handler(req: any, res: any) {
         mode: 'SINGLE_USER',
         type: singleType,
         dryRun,
-        sendEmail,
+        sendEmail: effectiveSendEmail,
+        emailBlockedByFlag: emailBlockedByFlag || result.emailSkippedReason === 'EMAIL_FLAG_DISABLED',
+        automationEnabled,
+        emailDispatchEnabled,
         respectScheduleWindow,
         localDate: result.localDate || defaultBrParts.localDate,
         durationMs,
@@ -312,14 +420,89 @@ export default async function handler(req: any, res: any) {
       });
     }
 
+    // Fail-closed para execução em lote real (não dryRun):
+    // Exige explicitamente BRIEFING_AUTOMATION_ENABLED=true no servidor E agendador não pausado.
+    if (!dryRun && !automationEnabled) {
+      return sendJson(res, 403, {
+        success: false,
+        error: 'BRIEFING_AUTOMATION_DISABLED',
+        message:
+          'Automação real de briefings bloqueada no servidor (BRIEFING_AUTOMATION_ENABLED != true). Use dryRun=true para simular.',
+        mode: 'BATCH_CYCLE',
+        type: requestedType,
+        dryRun: false,
+        sendEmail: false,
+        automationEnabled: false,
+        emailDispatchEnabled,
+        emailBlockedByFlag,
+        persisted: false,
+        emailsDispatched: 0,
+      });
+    }
+
+    if (!dryRun) {
+      const schedulerState = await briefingEngine.getSchedulerState();
+      if (schedulerState.paused) {
+        const pausedNow = new Date().toISOString();
+        briefingEngine.recordRunLog({
+          mode: 'BATCH_CYCLE',
+          type: requestedType,
+          localDate: defaultBrParts.localDate,
+          startedAt: pausedNow,
+          finishedAt: pausedNow,
+          durationMs: 0,
+          eligibleUsers: 0,
+          ready: 0,
+          sent: 0,
+          skippedDuplicates: 0,
+          skippedNoEvents: 0,
+          skippedDisabled: 0,
+          missedRecovered: 0,
+          failed: 0,
+          locked: false,
+          sendEmail: false,
+          respectScheduleWindow,
+          dryRun: false,
+          triggerSource,
+          pauseBlocked: true,
+          error: schedulerState.pauseReason || 'BRIEFING_SCHEDULER_PAUSED',
+        });
+        return sendJson(res, 423, {
+          success: false,
+          error: 'BRIEFING_SCHEDULER_PAUSED',
+          message:
+            schedulerState.pauseReason ||
+            'Agendador de briefings pausado emergencialmente pelo administrador.',
+          mode: 'BATCH_CYCLE',
+          type: requestedType,
+          dryRun: false,
+          paused: true,
+          pauseReason: schedulerState.pauseReason,
+          pausedAt: schedulerState.pausedAt,
+          automationEnabled,
+          emailDispatchEnabled,
+          persisted: false,
+          emailsDispatched: 0,
+        });
+      }
+    }
+
     const cycleSummary = await briefingEngine.runGenerationCycle({
       type: requestedType,
-      sendEmail,
+      sendEmail: effectiveSendEmail,
       dryRun,
       referenceDate,
       respectScheduleWindow,
       maxUsers,
       timeBudgetMs,
+      cursor,
+      useCheckpoint: useCheckpointParsed.value,
+      recoverMissedEditions: recoverMissedParsed.value,
+      missedRecoveryMaxAgeHours:
+        recoveryHoursParsed.value ?? DEFAULT_MISSED_RECOVERY_MAX_AGE_HOURS,
+      triggerSource,
+      enforceEmailServerFlag: true,
+      emailRequestedBlockedByFlag: emailBlockedByFlag,
     });
 
     if (cycleSummary.locked) {
@@ -330,6 +513,8 @@ export default async function handler(req: any, res: any) {
         mode: 'BATCH_CYCLE',
         type: requestedType,
         dryRun,
+        automationEnabled,
+        emailDispatchEnabled,
         persisted: false,
         emailsDispatched: 0,
         lockKey: cycleSummary.lockKey,
@@ -348,7 +533,10 @@ export default async function handler(req: any, res: any) {
       mode: 'BATCH_CYCLE',
       type: requestedType,
       dryRun,
-      sendEmail,
+      sendEmail: effectiveSendEmail,
+      emailBlockedByFlag,
+      automationEnabled,
+      emailDispatchEnabled,
       respectScheduleWindow,
       ...cycleSummary,
       persisted: !dryRun,

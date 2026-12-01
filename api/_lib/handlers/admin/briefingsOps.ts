@@ -9,22 +9,29 @@
  * Outbox de Notificações, Resend Deliveries e Locks para o Admin Center, sem PII.
  */
 
-import { sendJson, setCorsHeaders, getServerKeys } from '../../common.js';
-import { verifyAdminRequest } from '../../adminAuth.js';
+import { sendJson, setCorsHeaders, getServerKeys, readJsonBody } from '../../common.js';
+import { verifyAdminRequest, verifySupabaseAdminSession } from '../../adminAuth.js';
+import { safeCompare } from '../../crypto.js';
 import { getServerSupabase } from '../../db.js';
 import { executeSql, isPostgresConfigured } from '../../postgres.js';
+import { enforceRateLimit, hasTestRateLimiterStore } from '../../rateLimiter.js';
 import {
   briefingEngine,
   BriefingRunLogEntry,
+  BriefingSchedulerState,
   computeNextUserBriefingAt,
   DEFAULT_BRIEFING_TIMEZONE,
   DEFAULT_EVENING_TIME,
   DEFAULT_MORNING_TIME,
+  isBriefingAutomationEnabled,
+  isBriefingEmailDispatchEnabled,
   normalizeScheduleTime,
   resolveTimezone,
 } from '../../briefingEngine.js';
 import { getResendFromEmail } from '../../resendClient.js';
 import { listActiveDistributedLocks } from '../../distributedLock.js';
+
+export type SchedulerHealthStatus = 'PAUSED' | 'FAILING' | 'SIMULATION_ONLY' | 'READY';
 
 export interface BriefingOpsSnapshot {
   generatedAt: string;
@@ -35,8 +42,29 @@ export interface BriefingOpsSnapshot {
     cronSecretConfigured: boolean;
     cronBriefingsEnabledInVercel: boolean;
     externalSchedulerConfigured: boolean;
+    automationEnabled: boolean;
+    emailDispatchEnabled: boolean;
+    githubSchedulerEnabled: boolean;
+    schedulerStatus: SchedulerHealthStatus;
+    configWarnings: string[];
     outboxWorkerReady?: boolean;
     activeLocks: string[];
+  };
+  schedulerState: {
+    paused: boolean;
+    pauseReason: string | null;
+    pausedAt: string | null;
+    pausedBy: string | null;
+    hasPendingCursor: boolean;
+    cursorMask: string | null;
+    cursorEditionType: string | null;
+    cursorLocalDate: string | null;
+    cursorUpdatedAt: string | null;
+    lastAutoRunId: string | null;
+    lastAutoRunAt: string | null;
+    lastAutoStatus: string | null;
+    consecutiveFailures: number;
+    stateAvailable: boolean;
   };
   briefingsSummary: {
     total: number;
@@ -44,6 +72,11 @@ export interface BriefingOpsSnapshot {
     byType: Record<'MORNING' | 'EVENING', number>;
     last24hTotal: number;
     last24hFailed: number;
+    interruptedRuns24h: number;
+    skippedDisabled24h: number;
+    missedRecovered24h: number;
+    oldestOverdueAgeHours: number;
+    retryableDeliveriesCount: number;
     averageDurationMs: number;
     lastRunAt: string | null;
     recentFailedBriefings: Array<{
@@ -120,6 +153,8 @@ function maskUserId(rawId: unknown): string {
 
 let testOpsDeps: {
   verifyAdminRequest?: typeof verifyAdminRequest;
+  verifySupabaseAdminSession?: typeof verifySupabaseAdminSession;
+  enforceRateLimit?: typeof enforceRateLimit;
   getServerSupabase?: typeof getServerSupabase;
   isPostgresConfigured?: typeof isPostgresConfigured;
   executeSql?: typeof executeSql;
@@ -128,12 +163,58 @@ let testOpsDeps: {
 export function setBriefingsOpsTestDeps(
   deps: {
     verifyAdminRequest?: typeof verifyAdminRequest;
+    verifySupabaseAdminSession?: typeof verifySupabaseAdminSession;
+    enforceRateLimit?: typeof enforceRateLimit;
     getServerSupabase?: typeof getServerSupabase;
     isPostgresConfigured?: typeof isPostgresConfigured;
     executeSql?: typeof executeSql;
   } | null
 ): void {
   testOpsDeps = deps;
+}
+
+async function authorizeBriefingsOps(req: any): Promise<{
+  authorized: boolean;
+  statusCode: 200 | 401 | 403;
+  actorMask: string;
+}> {
+  if (testOpsDeps?.verifyAdminRequest && !testOpsDeps?.verifySupabaseAdminSession) {
+    const ok = await testOpsDeps.verifyAdminRequest(req);
+    return ok
+      ? { authorized: true, statusCode: 200, actorMask: 'admin_test' }
+      : { authorized: false, statusCode: 401, actorMask: '' };
+  }
+
+  const authHeader = String(req?.headers?.authorization || '');
+  if (!authHeader.startsWith('Bearer ')) {
+    return { authorized: false, statusCode: 401, actorMask: '' };
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return { authorized: false, statusCode: 401, actorMask: '' };
+  }
+
+  const adminSecret = (process.env.ADMIN_SECRET || '').trim();
+  if (adminSecret && safeCompare(token, adminSecret)) {
+    return { authorized: true, statusCode: 200, actorMask: 'admin_secret' };
+  }
+
+  const verifySessionFn =
+    testOpsDeps?.verifySupabaseAdminSession || verifySupabaseAdminSession;
+  const sessionRes = await verifySessionFn(req);
+  if (sessionRes.authorized) {
+    return {
+      authorized: true,
+      statusCode: 200,
+      actorMask: sessionRes.userId ? maskUserId(sessionRes.userId) : 'supabase_admin',
+    };
+  }
+
+  return {
+    authorized: false,
+    statusCode: sessionRes.statusCode === 403 ? 403 : 401,
+    actorMask: '',
+  };
 }
 
 async function fetchExactCount(
@@ -162,17 +243,35 @@ export default async function handler(req: any, res: any) {
     return;
   }
 
-  if (req.method !== 'GET') {
+  if (req.method !== 'GET' && req.method !== 'POST') {
     return sendJson(res, 405, {
       success: false,
       error: 'METHOD_NOT_ALLOWED',
-      message: 'Método não permitido. Utilize GET.',
+      message: 'Método não permitido. Utilize GET ou POST.',
     });
   }
 
-  const verifyFn = testOpsDeps?.verifyAdminRequest || verifyAdminRequest;
-  const authorized = await verifyFn(req);
-  if (!authorized) {
+  const shouldEnforceRateLimit =
+    Boolean(testOpsDeps?.enforceRateLimit) ||
+    hasTestRateLimiterStore() ||
+    isPostgresConfigured() ||
+    Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
+
+  if (shouldEnforceRateLimit) {
+    const rateLimitFn = testOpsDeps?.enforceRateLimit || enforceRateLimit;
+    const allowed = await rateLimitFn(req, res, 'admin', 'briefings-ops');
+    if (!allowed) return;
+  }
+
+  const auth = await authorizeBriefingsOps(req);
+  if (!auth.authorized) {
+    if (auth.statusCode === 403) {
+      return sendJson(res, 403, {
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'Acesso negado: esta operação exige sessão administrativa autorizada.',
+      });
+    }
     return sendJson(res, 401, {
       success: false,
       error: 'UNAUTHORIZED',
@@ -180,10 +279,123 @@ export default async function handler(req: any, res: any) {
     });
   }
 
+  const getSb = testOpsDeps?.getServerSupabase || getServerSupabase;
+  const sqlExec = testOpsDeps?.executeSql || executeSql;
+  const pgCheck = testOpsDeps?.isPostgresConfigured || isPostgresConfigured;
+
+  if (req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const rawAction = String(body?.action || '').trim().toLowerCase();
+
+      // Flags críticas do servidor NUNCA podem ser alteradas via navegador/API
+      if (
+        rawAction === 'set_server_flags' ||
+        rawAction === 'update_env_flags' ||
+        body?.automationEnabled !== undefined ||
+        body?.emailDispatchEnabled !== undefined ||
+        body?.BRIEFING_AUTOMATION_ENABLED !== undefined ||
+        body?.BRIEFING_EMAIL_DISPATCH_ENABLED !== undefined
+      ) {
+        return sendJson(res, 403, {
+          success: false,
+          error: 'SERVER_FLAG_IMMUTABLE_FROM_UI',
+          message:
+            'Flags críticas (BRIEFING_AUTOMATION_ENABLED e BRIEFING_EMAIL_DISPATCH_ENABLED) são imutáveis pelo navegador e só podem ser configuradas no ambiente do servidor.',
+        });
+      }
+
+      if (rawAction === 'pause') {
+        const reason = body?.reason
+          ? String(body.reason).trim().slice(0, 200)
+          : 'Pausa emergencial acionada no Admin Center';
+        const state = await briefingEngine.setSchedulerPause({
+          paused: true,
+          reason,
+          actor: auth.actorMask,
+        });
+        return sendJson(res, 200, {
+          success: true,
+          action: 'pause',
+          schedulerState: {
+            ...state,
+            cursorUserId: undefined,
+            hasPendingCursor: Boolean(state.cursorUserId),
+            cursorMask: state.cursorUserId ? maskUserId(state.cursorUserId) : null,
+          },
+        });
+      }
+
+      if (rawAction === 'resume') {
+        const state = await briefingEngine.setSchedulerPause({
+          paused: false,
+          reason: null,
+          actor: auth.actorMask,
+        });
+        return sendJson(res, 200, {
+          success: true,
+          action: 'resume',
+          schedulerState: {
+            ...state,
+            cursorUserId: undefined,
+            hasPendingCursor: Boolean(state.cursorUserId),
+            cursorMask: state.cursorUserId ? maskUserId(state.cursorUserId) : null,
+          },
+        });
+      }
+
+      if (rawAction === 'reset_cursor') {
+        const state = await briefingEngine.resetSchedulerCursor();
+        return sendJson(res, 200, {
+          success: true,
+          action: 'reset_cursor',
+          schedulerState: {
+            ...state,
+            cursorUserId: undefined,
+            hasPendingCursor: Boolean(state.cursorUserId),
+            cursorMask: state.cursorUserId ? maskUserId(state.cursorUserId) : null,
+          },
+        });
+      }
+
+      if (rawAction === 'retry_failed_briefings') {
+        const confirmed = body?.confirm === true || body?.confirmed === true;
+        const dryRun = confirmed ? Boolean(body?.dryRun) : true;
+        const limit = Math.max(1, Math.min(25, Number(body?.limit ?? 10) || 10));
+        const retrySummary = await briefingEngine.retryFailedBriefings({
+          limit,
+          dryRun,
+          sendEmail: false,
+          enforceEmailServerFlag: true,
+          triggerSource: 'ADMIN_RETRY_FAILED',
+        });
+        return sendJson(res, 200, {
+          success: true,
+          action: 'retry_failed_briefings',
+          confirmed,
+          ...retrySummary,
+          results: retrySummary.results.map(({ selectedEvents: _omit, userId, ...rest }) => ({
+            ...rest,
+            userId: maskUserId(userId),
+          })),
+        });
+      }
+
+      return sendJson(res, 400, {
+        success: false,
+        error: 'INVALID_BRIEFINGS_OPS_ACTION',
+        message: 'Ação operacional inválida. Utilize pause, resume, reset_cursor ou retry_failed_briefings.',
+      });
+    } catch (err: any) {
+      return sendJson(res, 500, {
+        success: false,
+        error: 'BRIEFINGS_OPS_ACTION_FAILED',
+        message: err?.message || 'Falha ao executar ação operacional de briefings.',
+      });
+    }
+  }
+
   try {
-    const getSb = testOpsDeps?.getServerSupabase || getServerSupabase;
-    const pgCheck = testOpsDeps?.isPostgresConfigured || isPostgresConfigured;
-    const sqlExec = testOpsDeps?.executeSql || executeSql;
     const supabase = getSb() as any;
     const keys = getServerKeys();
 
@@ -535,9 +747,88 @@ export default async function handler(req: any, res: any) {
       : [];
 
     const cronConfigured = Boolean(process.env.CRON_SECRET && process.env.CRON_SECRET.trim());
-    const externalSchedulerConfigured = Boolean(
-      cronConfigured && process.env.BRIEFING_SCHEDULER_ENABLED === 'true'
+    const automationEnabled = isBriefingAutomationEnabled();
+    const emailDispatchEnabled = isBriefingEmailDispatchEnabled();
+    const githubSchedulerEnabled = process.env.BRIEFING_SCHEDULER_ENABLED === 'true';
+    const externalSchedulerConfigured = Boolean(cronConfigured && automationEnabled);
+
+    const rawSchedulerState: BriefingSchedulerState = dbMetrics?.schedulerState
+      ? {
+          paused: Boolean(dbMetrics.schedulerState.paused),
+          pauseReason: dbMetrics.schedulerState.pauseReason
+            ? String(dbMetrics.schedulerState.pauseReason)
+            : null,
+          pausedAt: dbMetrics.schedulerState.pausedAt
+            ? String(dbMetrics.schedulerState.pausedAt)
+            : null,
+          pausedBy: dbMetrics.schedulerState.pausedBy
+            ? String(dbMetrics.schedulerState.pausedBy)
+            : null,
+          cursorUserId: dbMetrics.schedulerState.cursorUserId
+            ? String(dbMetrics.schedulerState.cursorUserId)
+            : null,
+          cursorEditionType: dbMetrics.schedulerState.cursorEditionType
+            ? String(dbMetrics.schedulerState.cursorEditionType)
+            : null,
+          cursorLocalDate: dbMetrics.schedulerState.cursorLocalDate
+            ? String(dbMetrics.schedulerState.cursorLocalDate)
+            : null,
+          cursorUpdatedAt: dbMetrics.schedulerState.cursorUpdatedAt
+            ? String(dbMetrics.schedulerState.cursorUpdatedAt)
+            : null,
+          lastAutoRunId: dbMetrics.schedulerState.lastAutoRunId
+            ? String(dbMetrics.schedulerState.lastAutoRunId)
+            : null,
+          lastAutoRunAt: dbMetrics.schedulerState.lastAutoRunAt
+            ? String(dbMetrics.schedulerState.lastAutoRunAt)
+            : null,
+          lastAutoStatus: dbMetrics.schedulerState.lastAutoStatus
+            ? String(dbMetrics.schedulerState.lastAutoStatus)
+            : null,
+          consecutiveFailures: Number(dbMetrics.schedulerState.consecutiveFailures || 0),
+          stateAvailable: true,
+        }
+      : await briefingEngine.getSchedulerState();
+
+    const bm = dbMetrics?.briefingsSummary || {};
+    const interruptedRuns24h =
+      typeof bm.interruptedRuns24h === 'number'
+        ? Number(bm.interruptedRuns24h)
+        : mergedRunLogs.filter(
+            (l) => !l.dryRun && (l.stoppedByTimeBudget || l.locked)
+          ).length;
+    const skippedDisabled24h =
+      typeof bm.skippedDisabled24h === 'number'
+        ? Number(bm.skippedDisabled24h)
+        : mergedRunLogs.reduce((acc, l) => acc + Number(l.skippedDisabled || 0), 0);
+    const missedRecovered24h =
+      typeof bm.missedRecovered24h === 'number'
+        ? Number(bm.missedRecovered24h)
+        : mergedRunLogs.reduce((acc, l) => acc + Number(l.missedRecovered || 0), 0);
+    const oldestOverdueAgeHours = Number(bm.oldestOverdueAgeHours || 0);
+    const retryableDeliveriesCount = Number(
+      rs.retryableDeliveriesCount ?? rs.retrying ?? 0
     );
+
+    const configWarnings: string[] = [];
+    if (!cronConfigured) configWarnings.push('CRON_SECRET_MISSING');
+    if (!automationEnabled) configWarnings.push('AUTOMATION_IN_SIMULATION_ONLY');
+    if (!emailDispatchEnabled) configWarnings.push('EMAIL_DISPATCH_DISABLED');
+    if (!keys.RESEND) configWarnings.push('RESEND_KEY_MISSING');
+    if (!process.env.RESEND_WEBHOOK_SECRET?.trim()) configWarnings.push('RESEND_WEBHOOK_SECRET_MISSING');
+    if (rawSchedulerState.paused) configWarnings.push('SCHEDULER_PAUSED');
+    if (rawSchedulerState.consecutiveFailures >= 2 || last24hFailed > 0) {
+      configWarnings.push('RECENT_FAILURES_DETECTED');
+    }
+
+    const schedulerStatus: SchedulerHealthStatus = rawSchedulerState.paused
+      ? 'PAUSED'
+      : rawSchedulerState.consecutiveFailures >= 2 ||
+          rawSchedulerState.lastAutoStatus === 'FAILED'
+        ? 'FAILING'
+        : automationEnabled
+          ? 'READY'
+          : 'SIMULATION_ONLY';
 
     const snapshot: BriefingOpsSnapshot = {
       generatedAt: now.toISOString(),
@@ -550,8 +841,35 @@ export default async function handler(req: any, res: any) {
         cronSecretConfigured: cronConfigured,
         cronBriefingsEnabledInVercel: false,
         externalSchedulerConfigured,
+        automationEnabled,
+        emailDispatchEnabled,
+        githubSchedulerEnabled,
+        schedulerStatus,
+        configWarnings,
         outboxWorkerReady: cronConfigured,
         activeLocks: dbActiveLocks,
+      },
+      schedulerState: {
+        paused: rawSchedulerState.paused,
+        pauseReason: rawSchedulerState.pauseReason,
+        pausedAt: rawSchedulerState.pausedAt,
+        pausedBy: rawSchedulerState.pausedBy
+          ? rawSchedulerState.pausedBy.includes('@') || rawSchedulerState.pausedBy.length > 20
+            ? maskUserId(rawSchedulerState.pausedBy)
+            : rawSchedulerState.pausedBy
+          : null,
+        hasPendingCursor: Boolean(rawSchedulerState.cursorUserId),
+        cursorMask: rawSchedulerState.cursorUserId
+          ? maskUserId(rawSchedulerState.cursorUserId)
+          : null,
+        cursorEditionType: rawSchedulerState.cursorEditionType,
+        cursorLocalDate: rawSchedulerState.cursorLocalDate,
+        cursorUpdatedAt: rawSchedulerState.cursorUpdatedAt,
+        lastAutoRunId: rawSchedulerState.lastAutoRunId,
+        lastAutoRunAt: rawSchedulerState.lastAutoRunAt,
+        lastAutoStatus: rawSchedulerState.lastAutoStatus,
+        consecutiveFailures: rawSchedulerState.consecutiveFailures,
+        stateAvailable: Boolean(rawSchedulerState.stateAvailable),
       },
       briefingsSummary: {
         total: totalBriefings,
@@ -559,6 +877,11 @@ export default async function handler(req: any, res: any) {
         byType,
         last24hTotal,
         last24hFailed,
+        interruptedRuns24h,
+        skippedDisabled24h,
+        missedRecovered24h,
+        oldestOverdueAgeHours,
+        retryableDeliveriesCount,
         averageDurationMs,
         lastRunAt,
         recentFailedBriefings,

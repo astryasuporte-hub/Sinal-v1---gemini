@@ -24,7 +24,7 @@ on:
           - 'true'
           - 'false'
       send_email:
-        description: 'Permitir disparo de e-mails Resend quando dry_run=false'
+        description: 'Permitir disparo de e-mails Resend (exige BRIEFING_EMAIL_ENABLED=true no GitHub e servidor)'
         required: true
         default: 'false'
         type: choice
@@ -32,7 +32,7 @@ on:
           - 'false'
           - 'true'
       max_users:
-        description: 'Limite máximo de usuários por execução'
+        description: 'Limite máximo de usuários por lote (1..500)'
         required: false
         default: '50'
         type: string
@@ -46,8 +46,11 @@ concurrency:
 
 jobs:
   run-briefing-cycle:
-    # Segurança: disparos automáticos ficam bloqueados até o proprietário definir
-    # vars.BRIEFING_SCHEDULER_ENABLED = 'true' e secrets.CRON_SECRET + secrets.FATOSBR_APP_URL no GitHub.
+    # Segurança fail-closed:
+    # - Execuções agendadas ficam bloqueadas até vars.BRIEFING_SCHEDULER_ENABLED == 'true'.
+    # - Mesmo quando habilitado, dryRun=true e sendEmail=false são o padrão estrito até liberação dupla:
+    #   vars.BRIEFING_REAL_RUN_ENABLED == 'true' (+ BRIEFING_AUTOMATION_ENABLED='true' no servidor)
+    #   vars.BRIEFING_EMAIL_ENABLED == 'true' (+ BRIEFING_EMAIL_DISPATCH_ENABLED='true' no servidor)
     if: github.event_name == 'workflow_dispatch' || vars.BRIEFING_SCHEDULER_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -64,41 +67,160 @@ jobs:
             exit 1
           fi
 
-      - name: Acionar /api/notifications/generate-briefings
+      - name: Acionar /api/notifications/generate-briefings com proteção fail-closed e continuação segura
         env:
           APP_URL: ${{ secrets.FATOSBR_APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          EVENT_NAME: ${{ github.event_name }}
+          VAR_SCHEDULER_ENABLED: ${{ vars.BRIEFING_SCHEDULER_ENABLED || 'false' }}
+          VAR_REAL_RUN_ENABLED: ${{ vars.BRIEFING_REAL_RUN_ENABLED || 'false' }}
+          VAR_EMAIL_ENABLED: ${{ vars.BRIEFING_EMAIL_ENABLED || 'false' }}
           INPUT_TYPE: ${{ github.event.inputs.type || 'AUTO' }}
-          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
-          INPUT_SEND_EMAIL: ${{ github.event.inputs.send_email || 'true' }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run || 'true' }}
+          INPUT_SEND_EMAIL: ${{ github.event.inputs.send_email || 'false' }}
           INPUT_MAX_USERS: ${{ github.event.inputs.max_users || '50' }}
         run: |
           set -euo pipefail
           BASE_URL="${APP_URL%/}"
-          if [ "${{ github.event_name }}" = "schedule" ]; then
+
+          case "$INPUT_TYPE" in
+            AUTO|MORNING|EVENING) ;;
+            *)
+              echo "Input inválido: type deve ser AUTO, MORNING ou EVENING."
+              exit 1
+              ;;
+          esac
+
+          case "$INPUT_DRY_RUN" in
+            true|false) ;;
+            *)
+              echo "Input inválido: dry_run deve ser true ou false."
+              exit 1
+              ;;
+          esac
+
+          case "$INPUT_SEND_EMAIL" in
+            true|false) ;;
+            *)
+              echo "Input inválido: send_email deve ser true ou false."
+              exit 1
+              ;;
+          esac
+
+          if ! printf '%s' "$INPUT_MAX_USERS" | grep -Eq '^[0-9]+$' || [ "$INPUT_MAX_USERS" -lt 1 ] || [ "$INPUT_MAX_USERS" -gt 500 ]; then
+            echo "Input inválido: max_users deve ser inteiro entre 1 e 500."
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "schedule" ]; then
             EDITION_TYPE="AUTO"
-            DRY_RUN="false"
-            SEND_EMAIL="true"
+            if [ "$VAR_REAL_RUN_ENABLED" = "true" ]; then
+              DRY_RUN="false"
+            else
+              DRY_RUN="true"
+            fi
+            if [ "$DRY_RUN" = "false" ] && [ "$VAR_EMAIL_ENABLED" = "true" ]; then
+              SEND_EMAIL="true"
+            else
+              SEND_EMAIL="false"
+            fi
           else
             EDITION_TYPE="$INPUT_TYPE"
             DRY_RUN="$INPUT_DRY_RUN"
             SEND_EMAIL="$INPUT_SEND_EMAIL"
+
+            if [ "$DRY_RUN" = "false" ] && [ "$VAR_REAL_RUN_ENABLED" != "true" ]; then
+              echo "Execução real bloqueada (fail-closed): defina vars.BRIEFING_REAL_RUN_ENABLED='true' antes de rodar dry_run=false."
+              exit 1
+            fi
+            if [ "$SEND_EMAIL" = "true" ]; then
+              if [ "$DRY_RUN" = "true" ]; then
+                SEND_EMAIL="false"
+              elif [ "$VAR_EMAIL_ENABLED" != "true" ]; then
+                echo "Envio de e-mail bloqueado (fail-closed): defina vars.BRIEFING_EMAIL_ENABLED='true' antes de rodar send_email=true."
+                exit 1
+              fi
+            fi
           fi
 
-          PAYLOAD=$(printf '{"type":"%s","respectSchedule":true,"dryRun":%s,"sendEmail":%s,"maxUsers":%s,"timeBudgetMs":42000}' \
-            "$EDITION_TYPE" "$DRY_RUN" "$SEND_EMAIL" "$INPUT_MAX_USERS")
+          echo "Scheduler Config -> event=${EVENT_NAME} type=${EDITION_TYPE} dryRun=${DRY_RUN} sendEmail=${SEND_EMAIL} maxUsers=${INPUT_MAX_USERS}"
 
-          HTTP_CODE=$(curl -sS -o /tmp/briefing-response.json -w "%{http_code}" \
-            -X POST "${BASE_URL}/api/notifications/generate-briefings" \
-            -H "Authorization: Bearer ${CRON_SECRET}" \
-            -H "Content-Type: application/json" \
-            -d "$PAYLOAD")
+          NEXT_CURSOR=""
+          BATCH_INDEX=1
+          MAX_BATCHES=3
 
-          echo "HTTP_CODE=${HTTP_CODE}"
-          cat /tmp/briefing-response.json
-          echo ""
+          while [ "$BATCH_INDEX" -le "$MAX_BATCHES" ]; do
+            if [ -n "$NEXT_CURSOR" ]; then
+              PAYLOAD=$(printf '{"type":"%s","respectSchedule":true,"dryRun":%s,"sendEmail":%s,"maxUsers":%s,"timeBudgetMs":40000,"recoverMissed":true,"useCheckpoint":true,"triggerSource":"GITHUB_ACTIONS","cursor":"%s"}' \
+                "$EDITION_TYPE" "$DRY_RUN" "$SEND_EMAIL" "$INPUT_MAX_USERS" "$NEXT_CURSOR")
+            else
+              PAYLOAD=$(printf '{"type":"%s","respectSchedule":true,"dryRun":%s,"sendEmail":%s,"maxUsers":%s,"timeBudgetMs":40000,"recoverMissed":true,"useCheckpoint":true,"triggerSource":"GITHUB_ACTIONS"}' \
+                "$EDITION_TYPE" "$DRY_RUN" "$SEND_EMAIL" "$INPUT_MAX_USERS")
+            fi
 
-          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
-            echo "Falha ao executar ciclo de briefings (HTTP ${HTTP_CODE})"
-            exit 1
-          fi
+            HTTP_CODE=$(curl -sS -o /tmp/briefing-response.json -w "%{http_code}" \
+              -X POST "${BASE_URL}/api/notifications/generate-briefings" \
+              -H "Authorization: Bearer ${CRON_SECRET}" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD")
+
+            SUMMARY_LINE=$(python3 - <<'PY'
+          import json
+          try:
+              with open('/tmp/briefing-response.json', 'r', encoding='utf-8') as f:
+                  d = json.load(f)
+              keys = [
+                  'success', 'mode', 'type', 'dryRun', 'sendEmail', 'paused', 'locked',
+                  'consideredUsers', 'eligibleUsers', 'processed', 'ready', 'sent',
+                  'skippedDuplicates', 'skippedNoEvents', 'skippedDisabled', 'missedRecovered',
+                  'failed', 'stoppedByTimeBudget', 'hasMore', 'remainingCount',
+                  'durationMs', 'persisted', 'emailsDispatched', 'error'
+              ]
+              out = {k: d.get(k) for k in keys if k in d}
+              print(json.dumps(out, ensure_ascii=False))
+          except Exception:
+              print('{"parseError": true}')
+          PY
+            )
+
+            echo "Batch #${BATCH_INDEX} -> HTTP_CODE=${HTTP_CODE} SUMMARY=${SUMMARY_LINE}"
+
+            if [ "$HTTP_CODE" -eq 423 ] && [ "$EVENT_NAME" = "schedule" ]; then
+              echo "Agendador pausado no servidor (HTTP 423). Encerrando sem erro."
+              exit 0
+            fi
+
+            if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+              echo "Falha ao executar ciclo de briefings (HTTP ${HTTP_CODE})"
+              exit 1
+            fi
+
+            HAS_MORE=$(python3 - <<'PY'
+          import json
+          try:
+              with open('/tmp/briefing-response.json', 'r', encoding='utf-8') as f:
+                  d = json.load(f)
+              print('true' if d.get('hasMore') and d.get('nextCursor') and not d.get('dryRun') else 'false')
+          except Exception:
+              print('false')
+          PY
+            )
+
+            if [ "$HAS_MORE" != "true" ]; then
+              break
+            fi
+
+            NEXT_CURSOR=$(python3 - <<'PY'
+          import json
+          with open('/tmp/briefing-response.json', 'r', encoding='utf-8') as f:
+              d = json.load(f)
+          print(str(d.get('nextCursor') or ''))
+          PY
+            )
+
+            if [ -z "$NEXT_CURSOR" ]; then
+              break
+            fi
+
+            BATCH_INDEX=$((BATCH_INDEX + 1))
+          done

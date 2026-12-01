@@ -15,6 +15,7 @@ import {
   Inbox,
   Lock,
   Mail,
+  PauseCircle,
   Play,
   RefreshCw,
   RotateCcw,
@@ -24,6 +25,7 @@ import {
 import {
   adminService,
   BriefingDryRunResultDto,
+  BriefingOpsActionResultDto,
   BriefingOpsSnapshotDto,
   formatBriefingBlockedReason,
   formatOutboxErrorMessage,
@@ -82,6 +84,39 @@ export const AdminBriefingOpsPanel: React.FC = () => {
   const [briefingDryRunResult, setBriefingDryRunResult] = useState<BriefingDryRunResultDto | null>(null);
   const [pilotConfirmOpen, setPilotConfirmOpen] = useState(false);
   const [isRunningAdminPilot, setIsRunningAdminPilot] = useState(false);
+
+  const [schedulerConfirm, setSchedulerConfirm] = useState<
+    'pause' | 'resume' | 'reset_cursor' | 'retry_failed_briefings' | null
+  >(null);
+  const [pauseReasonInput, setPauseReasonInput] = useState<string>(
+    'Pausa preventiva acionada via Admin Center'
+  );
+  const [isRunningSchedulerAction, setIsRunningSchedulerAction] = useState(false);
+  const [schedulerActionError, setSchedulerActionError] = useState<string | null>(null);
+  const [schedulerActionResult, setSchedulerActionResult] =
+    useState<BriefingOpsActionResultDto | null>(null);
+
+  const handleExecuteSchedulerAction = async (
+    action: 'pause' | 'resume' | 'reset_cursor' | 'retry_failed_briefings'
+  ) => {
+    setIsRunningSchedulerAction(true);
+    setSchedulerActionError(null);
+    const res = await adminService.runBriefingOpsAction({
+      action,
+      ...(action === 'pause' ? { reason: pauseReasonInput.trim() || undefined } : {}),
+      ...(action === 'retry_failed_briefings' ? { confirm: true, dryRun: false, limit: 10 } : {}),
+    });
+    setIsRunningSchedulerAction(false);
+    setSchedulerConfirm(null);
+    if (!res.success || !res.result) {
+      setSchedulerActionError(
+        formatOutboxErrorMessage(res.error || 'Falha ao executar ação de governança do agendador.')
+      );
+      return;
+    }
+    setSchedulerActionResult(res.result);
+    await loadSnapshot();
+  };
 
   const handleRunBriefingDryRun = async () => {
     setIsRunningBriefingDryRun(true);
@@ -354,6 +389,216 @@ export const AdminBriefingOpsPanel: React.FC = () => {
               </div>
             </div>
           )}
+
+          {/* Estado do Agendador & Governança (V2.5.3) */}
+          <div className="p-4 rounded-xl bg-[#0a0e17] border border-[#182136] space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-2.5 border-b border-[#182136]">
+              <div>
+                <h4 className="text-xs sm:text-sm font-bold text-white flex items-center gap-2">
+                  <PauseCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>Estado do Agendador & Governança Automática</span>
+                </h4>
+                <p className="text-[11px] text-zinc-400 mt-0.5">
+                  Diagnóstico de flags do servidor (somente leitura), pausa emergencial, cursor de lote e recuperação de falhas.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span
+                  className={`font-mono px-2 py-1 rounded border text-[10px] ${
+                    snapshot.environment.schedulerStatus === 'PAUSED'
+                      ? 'bg-red-500/15 text-red-200 border-red-500/40'
+                      : snapshot.environment.schedulerStatus === 'FAILING'
+                        ? 'bg-amber-500/15 text-amber-200 border-amber-500/40'
+                        : snapshot.environment.schedulerStatus === 'READY'
+                          ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/40'
+                          : 'bg-sky-500/15 text-sky-200 border-sky-500/40'
+                  }`}
+                >
+                  STATUS: {snapshot.environment.schedulerStatus || 'SIMULATION_ONLY'}
+                </span>
+
+                {snapshot.schedulerState?.paused ? (
+                  <button
+                    type="button"
+                    disabled={isRunningSchedulerAction}
+                    onClick={() => setSchedulerConfirm('resume')}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-xs font-medium text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+                  >
+                    <Play className="w-3 h-3 text-emerald-300" />
+                    <span>Retomar Agendador</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isRunningSchedulerAction}
+                    onClick={() => setSchedulerConfirm('pause')}
+                    className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-medium text-amber-200 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+                  >
+                    <PauseCircle className="w-3.5 h-3.5 text-amber-300" />
+                    <span>Pausar Agendador</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={isRunningSchedulerAction}
+                  onClick={() => setSchedulerConfirm('retry_failed_briefings')}
+                  className="px-2.5 py-1 rounded-lg bg-[#141a2b] hover:bg-[#1b233a] border border-[#273454] text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3 h-3 text-sky-400" />
+                  <span>Reprocessar Briefings Falhos</span>
+                </button>
+
+                {snapshot.schedulerState?.hasPendingCursor && (
+                  <button
+                    type="button"
+                    disabled={isRunningSchedulerAction}
+                    onClick={() => setSchedulerConfirm('reset_cursor')}
+                    className="px-2.5 py-1 rounded-lg bg-[#141a2b] hover:bg-[#1b233a] border border-[#273454] text-xs font-medium text-zinc-300 inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+                  >
+                    <span>Limpar Cursor</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono tabular-nums">
+              <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
+                <div className="text-[10px] text-zinc-400">Flags do Servidor (Read-only)</div>
+                <div className="text-zinc-200 mt-0.5">
+                  Automação: <strong>{snapshot.environment.automationEnabled ? 'ON' : 'OFF (simulação)'}</strong>
+                </div>
+                <div className="text-[10px] text-zinc-400">
+                  E-mail Resend: <strong>{snapshot.environment.emailDispatchEnabled ? 'ON' : 'BLOQUEADO'}</strong>
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
+                <div className="text-[10px] text-zinc-400">Última Execução Auto</div>
+                <div className="text-zinc-200 mt-0.5">
+                  {snapshot.schedulerState?.lastAutoStatus || 'SEM REGISTRO'}
+                </div>
+                <div className="text-[10px] text-zinc-400">
+                  Falhas seguidas: {snapshot.schedulerState?.consecutiveFailures ?? 0} · Cursor:{' '}
+                  {snapshot.schedulerState?.hasPendingCursor ? snapshot.schedulerState.cursorMask : 'livre'}
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
+                <div className="text-[10px] text-zinc-400">Resiliência (24h)</div>
+                <div className="text-zinc-200 mt-0.5">
+                  Cortes/Locks: {snapshot.briefingsSummary.interruptedRuns24h ?? 0} · Atrasados rec.:{' '}
+                  {snapshot.briefingsSummary.missedRecovered24h ?? 0}
+                </div>
+                <div className="text-[10px] text-zinc-400">
+                  Bloqueados janela/acesso: {snapshot.briefingsSummary.skippedDisabled24h ?? 0}
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-[#111625] border border-[#1a2236]">
+                <div className="text-[10px] text-zinc-400">Atraso & Retries</div>
+                <div className="text-zinc-200 mt-0.5">
+                  Pendente antigo: {(snapshot.briefingsSummary.oldestOverdueAgeHours ?? 0).toFixed(1)}h
+                </div>
+                <div className="text-[10px] text-zinc-400">
+                  E-mails p/ retry: {snapshot.briefingsSummary.retryableDeliveriesCount ?? 0}
+                </div>
+              </div>
+            </div>
+
+            {Array.isArray(snapshot.environment.configWarnings) &&
+              snapshot.environment.configWarnings.length > 0 && (
+                <div className="text-[10px] font-mono text-amber-200/90 flex flex-wrap gap-1.5">
+                  <span className="text-zinc-400">Diagnóstico:</span>
+                  {snapshot.environment.configWarnings.map((w) => (
+                    <span
+                      key={w}
+                      className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30"
+                    >
+                      {w}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+            {schedulerConfirm && (
+              <div className="p-3 rounded-lg bg-amber-950/30 border border-amber-700/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="text-amber-100 space-y-1 flex-1">
+                  {schedulerConfirm === 'pause' && (
+                    <div className="space-y-1.5">
+                      <div>
+                        Confirmar <strong>pausa emergencial</strong> do agendador automático de briefings (dry-run continuará permitido)?
+                      </div>
+                      <input
+                        type="text"
+                        value={pauseReasonInput}
+                        onChange={(e) => setPauseReasonInput(e.target.value)}
+                        placeholder="Motivo da pausa operacional"
+                        className="w-full max-w-md bg-[#0c111d] border border-[#24304d] rounded px-2 py-1 text-[11px] text-zinc-200"
+                      />
+                    </div>
+                  )}
+                  {schedulerConfirm === 'resume' && (
+                    <div>
+                      Confirmar <strong>retomada</strong> do estado operacional do agendador? (A execução real continua sujeita às flags de ambiente do servidor.)
+                    </div>
+                  )}
+                  {schedulerConfirm === 'reset_cursor' && (
+                    <div>
+                      Confirmar limpeza do cursor de paginação pendente? O próximo ciclo iniciará do começo da fila ordenada.
+                    </div>
+                  )}
+                  {schedulerConfirm === 'retry_failed_briefings' && (
+                    <div>
+                      Confirmar reprocessamento seguro de até 10 briefings em <strong>FAILED</strong> / <strong>GENERATING</strong> travados (somente in-app, <code className="font-mono">sendEmail=false</code>)?
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isRunningSchedulerAction}
+                    onClick={() => setSchedulerConfirm(null)}
+                    className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRunningSchedulerAction}
+                    onClick={() => void handleExecuteSchedulerAction(schedulerConfirm)}
+                    className="px-3 py-1 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-xs cursor-pointer disabled:opacity-50"
+                  >
+                    {isRunningSchedulerAction ? 'Executando...' : 'Confirmar Ação'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {schedulerActionError && (
+              <div className="p-2.5 rounded-lg bg-red-950/30 border border-red-800/50 text-xs text-red-200 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                <span>{schedulerActionError}</span>
+              </div>
+            )}
+
+            {schedulerActionResult && (
+              <div className="p-2.5 rounded-lg bg-[#111625] border border-[#24304d] text-[11px] font-mono text-zinc-200 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Ação aplicada: <strong>{schedulerActionResult.action}</strong>
+                  {schedulerActionResult.action === 'retry_failed_briefings'
+                    ? ` · elegíveis ${schedulerActionResult.matchedCount ?? 0} · recuperados ${schedulerActionResult.recovered ?? 0} · falhas ${schedulerActionResult.failed ?? 0}`
+                    : schedulerActionResult.schedulerState
+                      ? ` · pausado: ${schedulerActionResult.schedulerState.paused ? 'sim' : 'não'}`
+                      : ''}
+                </span>
+                {schedulerActionResult.schedulerState?.pauseReason && (
+                  <span className="text-amber-300">{schedulerActionResult.schedulerState.pauseReason}</span>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* Simulador Dry-Run do Briefing Engine (V2.5.2) */}
           <div className="p-4 rounded-xl bg-[#0a0e17] border border-[#182136] space-y-3">
@@ -1257,6 +1502,7 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                       <div className="flex items-center justify-between gap-2 text-zinc-200">
                         <span>
                           {log.type} · {log.mode} {log.dryRun ? '(dry-run)' : ''} · {log.localDate}
+                          {log.triggerSource ? ` · ${log.triggerSource}` : ''}
                         </span>
                         <span className="text-zinc-400">{log.durationMs}ms</span>
                       </div>
@@ -1266,8 +1512,13 @@ export const AdminBriefingOpsPanel: React.FC = () => {
                         <span>Sent: {log.sent}</span>
                         <span>Dup: {log.skippedDuplicates}</span>
                         <span>Desativado/Janela: {log.skippedDisabled ?? 0}</span>
+                        {(log.missedRecovered ?? 0) > 0 && (
+                          <span className="text-sky-300">Atrasados rec.: {log.missedRecovered}</span>
+                        )}
                         <span>Falhas: {log.failed}</span>
+                        {log.hasMore && <span className="text-amber-300">HAS MORE</span>}
                         {log.stoppedByTimeBudget && <span className="text-amber-300">TIME BUDGET</span>}
+                        {log.pauseBlocked && <span className="text-red-300">PAUSED</span>}
                         {log.locked && <span className="text-amber-300">LOCKED</span>}
                       </div>
                       {log.error && (

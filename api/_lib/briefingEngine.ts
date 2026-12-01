@@ -50,6 +50,32 @@ export const DEFAULT_BRIEFING_TIMEZONE = 'America/Sao_Paulo';
 export const DEFAULT_MORNING_TIME = '07:00';
 export const DEFAULT_EVENING_TIME = '20:00';
 export const MAX_BRIEFING_TIME_BUDGET_MS = 45_000;
+export const DEFAULT_MISSED_RECOVERY_MAX_AGE_HOURS = 18;
+export const MAX_MISSED_RECOVERY_MAX_AGE_HOURS = 48;
+
+export function isBriefingAutomationEnabled(): boolean {
+  return String(process.env.BRIEFING_AUTOMATION_ENABLED || '').trim().toLowerCase() === 'true';
+}
+
+export function isBriefingEmailDispatchEnabled(): boolean {
+  return String(process.env.BRIEFING_EMAIL_DISPATCH_ENABLED || '').trim().toLowerCase() === 'true';
+}
+
+export interface BriefingSchedulerState {
+  paused: boolean;
+  pauseReason: string | null;
+  pausedAt: string | null;
+  pausedBy: string | null;
+  cursorUserId: string | null;
+  cursorEditionType: string | null;
+  cursorLocalDate: string | null;
+  cursorUpdatedAt: string | null;
+  lastAutoRunId: string | null;
+  lastAutoRunAt: string | null;
+  lastAutoStatus: string | null;
+  consecutiveFailures: number;
+  stateAvailable?: boolean;
+}
 
 export interface BriefingEventCandidate {
   id: string;
@@ -121,10 +147,12 @@ export interface GenerateBriefingResult {
   emailSent?: boolean;
   emailSkippedReason?:
     | 'DISABLED_OR_NO_EMAIL'
+    | 'EMAIL_FLAG_DISABLED'
     | 'OPTED_OUT'
     | 'ALREADY_SENT'
     | 'RESEND_UNCONFIGURED'
     | 'DRY_RUN';
+  isMissedRecovery?: boolean;
   accessBlockedReason?: string;
   emailError?: string;
   providerMessageId?: string;
@@ -148,12 +176,17 @@ export interface BriefingRunLogEntry {
   skippedDuplicates: number;
   skippedNoEvents: number;
   skippedDisabled?: number;
+  missedRecovered?: number;
   failed: number;
   locked: boolean;
   sendEmail: boolean;
   respectScheduleWindow: boolean;
   dryRun?: boolean;
   stoppedByTimeBudget?: boolean;
+  hasMore?: boolean;
+  nextCursor?: string | null;
+  triggerSource?: string;
+  pauseBlocked?: boolean;
   maxUsers?: number;
   error?: string;
 }
@@ -619,6 +652,7 @@ async function getDeliveryRecord(
   status?: string;
   provider_message_id?: string | null;
   attempt_count?: number;
+  max_attempts?: number;
   accepted_at?: string | null;
   next_retry_at?: string | null;
 } | null> {
@@ -714,6 +748,50 @@ async function persistJobRunToStore(entry: BriefingRunLogEntry): Promise<void> {
         : 'MORNING';
 
   if (d.isPostgresConfigured()) {
+    const execRunSqlV2 = (editionVal: string) =>
+      d.executeSql(
+        `SELECT public.record_briefing_job_run_v2($1,$2,$3,$4::date,$5::timestamptz,$6::timestamptz,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
+        [
+          entry.runId,
+          entry.mode,
+          editionVal,
+          entry.localDate,
+          entry.startedAt,
+          entry.finishedAt,
+          entry.durationMs,
+          entry.eligibleUsers,
+          entry.ready,
+          entry.sent,
+          entry.skippedDuplicates,
+          entry.skippedNoEvents,
+          entry.failed,
+          entry.locked,
+          entry.sendEmail,
+          entry.respectScheduleWindow,
+          entry.error || null,
+          Boolean(entry.dryRun),
+          Boolean(entry.stoppedByTimeBudget),
+          Boolean(entry.hasMore),
+          entry.nextCursor || null,
+          entry.skippedDisabled ?? 0,
+          entry.missedRecovered ?? 0,
+          entry.triggerSource || null,
+          Boolean(entry.pauseBlocked),
+        ]
+      );
+
+    try {
+      await execRunSqlV2(entry.type);
+      return;
+    } catch (errV2: any) {
+      if (entry.type === 'AUTO' && (errV2?.code === '23514' || String(errV2?.message || '').includes('edition_type'))) {
+        try {
+          await execRunSqlV2(fallbackEdition);
+          return;
+        } catch {}
+      }
+    }
+
     const execRunSql = (editionVal: string) =>
       d.executeSql(
         `SELECT public.record_briefing_job_run($1,$2,$3,$4::date,$5::timestamptz,$6::timestamptz,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
@@ -754,6 +832,35 @@ async function persistJobRunToStore(entry: BriefingRunLogEntry): Promise<void> {
   try {
     const sb = d.getServerSupabase() as any;
     if (sb && typeof sb.rpc === 'function') {
+      const v2Res = await sb.rpc('record_briefing_job_run_v2', {
+        p_run_id: entry.runId,
+        p_mode: entry.mode,
+        p_edition_type: entry.type,
+        p_local_date: entry.localDate,
+        p_started_at: entry.startedAt,
+        p_finished_at: entry.finishedAt,
+        p_duration_ms: entry.durationMs,
+        p_eligible_users: entry.eligibleUsers,
+        p_ready_count: entry.ready,
+        p_sent_count: entry.sent,
+        p_skipped_duplicates: entry.skippedDuplicates,
+        p_skipped_no_events: entry.skippedNoEvents,
+        p_failed_count: entry.failed,
+        p_locked: entry.locked,
+        p_send_email: entry.sendEmail,
+        p_respect_schedule: entry.respectScheduleWindow,
+        p_error_message: entry.error || null,
+        p_dry_run: Boolean(entry.dryRun),
+        p_stopped_by_budget: Boolean(entry.stoppedByTimeBudget),
+        p_has_more: Boolean(entry.hasMore),
+        p_next_cursor: entry.nextCursor || null,
+        p_skipped_disabled: entry.skippedDisabled ?? 0,
+        p_missed_recovered: entry.missedRecovered ?? 0,
+        p_trigger_source: entry.triggerSource || null,
+        p_pause_blocked: Boolean(entry.pauseBlocked),
+      });
+      if (!v2Res?.error) return;
+
       const execRpc = (editionVal: string) =>
         sb.rpc('record_briefing_job_run', {
           p_run_id: entry.runId,
@@ -1028,6 +1135,62 @@ export function computeNextUserBriefingAt(
     return candidateInstant.toISOString();
   }
   return zonedWallTimeToUtcDate(shiftLocalDate(zonedNow.localDate, 1), targetTime, tz, 0, 0).toISOString();
+}
+
+/**
+ * Avalia se uma edição perdida do dia local anterior (ex.: EVENING de ontem perdido por atraso
+ * do agendador e recuperado na manhã seguinte) pode ser recuperada de forma segura e limitada:
+ * - Nunca sobrescreve a edição do dia atual (só recupera se a janela de hoje daquela mesma edição
+ *   ainda não abriu).
+ * - Respeita janela máxima parametrizável (6h..48h, padrão 18h).
+ * - Respeita weekendEdition na data histórica perdida.
+ */
+export function evaluateMissedEditionCandidate(
+  user: Pick<EligibleBriefingUser, 'timezone' | 'morningTime' | 'eveningTime' | 'weekendEdition'>,
+  edition: BriefingEditionType,
+  referenceDate: Date,
+  maxAgeHours = DEFAULT_MISSED_RECOVERY_MAX_AGE_HOURS
+): {
+  eligible: boolean;
+  missedLocalDate?: string;
+  missedReferenceDate?: Date;
+  ageHours?: number;
+  reason?: string;
+} {
+  const tz = resolveTimezone(user.timezone);
+  const boundedHours = Math.max(
+    6,
+    Math.min(MAX_MISSED_RECOVERY_MAX_AGE_HOURS, Number(maxAgeHours) || DEFAULT_MISSED_RECOVERY_MAX_AGE_HOURS)
+  );
+
+  if (isUserWithinScheduleWindow(user, edition, referenceDate)) {
+    return { eligible: false, reason: 'TODAY_WINDOW_ALREADY_OPEN' };
+  }
+
+  const todayParts = getZonedDateParts(referenceDate, tz);
+  const prevLocalDate = shiftLocalDate(todayParts.localDate, -1);
+  const targetTime = edition === 'EVENING' ? user.eveningTime : user.morningTime;
+  const prevScheduled = zonedWallTimeToUtcDate(prevLocalDate, targetTime, tz, 0, 0);
+  const ageHours = (referenceDate.getTime() - prevScheduled.getTime()) / 3_600_000;
+
+  if (!Number.isFinite(ageHours) || ageHours <= 0) {
+    return { eligible: false, reason: 'NOT_PAST_YET' };
+  }
+  if (ageHours > boundedHours) {
+    return { eligible: false, reason: 'RECOVERY_WINDOW_EXPIRED', ageHours };
+  }
+
+  const missedReferenceDate = new Date(prevScheduled.getTime() + 60_000);
+  if (!user.weekendEdition && isWeekendInTimezone(missedReferenceDate, tz)) {
+    return { eligible: false, reason: 'WEEKEND_DISABLED_ON_MISSED_DATE', ageHours };
+  }
+
+  return {
+    eligible: true,
+    missedLocalDate: prevLocalDate,
+    missedReferenceDate,
+    ageHours,
+  };
 }
 
 /**
@@ -1325,6 +1488,7 @@ async function loadMergedCandidateUsers(supabase: any): Promise<{
     });
   }
 
+  users.sort((a, b) => a.userId.localeCompare(b.userId));
   return { users, rawSettingsByUser };
 }
 
@@ -1677,6 +1841,7 @@ export const briefingEngine = {
       limit?: number;
       referenceDate?: Date;
       prefetchedPool?: PrefetchedBriefingEventPool;
+      excludeEventIds?: string[];
     }
   ): Promise<BriefingEventCandidate[]> {
     const { getServerSupabase: getSb } = getDeps();
@@ -1686,6 +1851,10 @@ export const briefingEngine = {
     const anchorMs = (options?.referenceDate || new Date()).getTime();
     const cutoffIso = new Date(anchorMs - windowHours * 3600 * 1000).toISOString();
     const pool = options?.prefetchedPool;
+    const excludedSet =
+      Array.isArray(options?.excludeEventIds) && options.excludeEventIds.length > 0
+        ? new Set(options.excludeEventIds.map((id) => String(id)))
+        : null;
 
     const safeSelect = async (fn: () => Promise<any>) => {
       try {
@@ -1712,7 +1881,7 @@ export const briefingEngine = {
       throw new Error(`Falha ao consultar acontecimentos reais: ${recentEventsRes.error.message}`);
     }
 
-    const candidates: BriefingEventCandidate[] = pool
+    const rawMappedCandidates: BriefingEventCandidate[] = pool
       ? pool.candidates
       : (recentEventsRes.data || [])
           .filter((e: any) => e?.id && e?.title)
@@ -1729,6 +1898,10 @@ export const briefingEngine = {
             image_url: e.image_url ? String(e.image_url) : undefined,
             article_count: typeof e.article_count === 'number' ? e.article_count : undefined,
           }));
+
+    const candidates = excludedSet
+      ? rawMappedCandidates.filter((c) => !excludedSet.has(c.id))
+      : rawMappedCandidates;
 
     if (candidates.length === 0) {
       return [];
@@ -1941,6 +2114,10 @@ export const briefingEngine = {
     morningTime?: string | null;
     eveningTime?: string | null;
     retryDelayBaseMs?: number;
+    excludeEventIds?: string[];
+    isMissedRecovery?: boolean;
+    enforceEmailServerFlag?: boolean;
+    emailRequestedBlockedByFlag?: boolean;
     prefetchedEventPool?: PrefetchedBriefingEventPool;
     prefetchedAccessDecision?: { allowed: boolean; reason?: string };
     prefetchedSchedulePrefs?: {
@@ -2198,10 +2375,13 @@ export const briefingEngine = {
       ) {
         isReconcilingReadyEmail = true;
       } else if (prefetchedDelivery.status === 'FAILED') {
+        const attempts = Number(prefetchedDelivery.attempt_count ?? 0);
+        const maxAttempts = Number(prefetchedDelivery.max_attempts ?? 5);
         const nextRetryMs = prefetchedDelivery.next_retry_at
           ? new Date(prefetchedDelivery.next_retry_at).getTime()
           : Number.POSITIVE_INFINITY;
-        isReconcilingReadyEmail = Number.isFinite(nextRetryMs) && nextRetryMs <= Date.now();
+        isReconcilingReadyEmail =
+          attempts < maxAttempts && Number.isFinite(nextRetryMs) && nextRetryMs <= Date.now();
       } else {
         isReconcilingReadyEmail = false;
       }
@@ -2213,6 +2393,7 @@ export const briefingEngine = {
         type: params.type,
         status: 'SKIPPED_DUPLICATE',
         ...(isDryRun ? { dryRun: true } : {}),
+        ...(params.isMissedRecovery ? { isMissedRecovery: true } : {}),
         briefingId: String(existing.id),
         localDate,
         periodStart,
@@ -2228,6 +2409,7 @@ export const briefingEngine = {
       periodEnd,
       referenceDate: refDate,
       prefetchedPool: params.prefetchedEventPool,
+      excludeEventIds: params.excludeEventIds,
     });
     if (selectedEvents.length === 0 && !isReconcilingReadyEmail) {
       return {
@@ -2235,6 +2417,7 @@ export const briefingEngine = {
         type: params.type,
         status: 'SKIPPED_NO_EVENTS',
         ...(isDryRun ? { dryRun: true } : {}),
+        ...(params.isMissedRecovery ? { isMissedRecovery: true } : {}),
         localDate,
         periodStart,
         periodEnd,
@@ -2615,7 +2798,39 @@ export const briefingEngine = {
       }
     }
 
-    // Etapas 6 & 7: Envio por e-mail somente se solicitado, opt-in ativo, não enviado antes e Resend operacional
+    // Etapas 6 & 7: Envio por e-mail somente se flag servidor permitir, solicitado, opt-in ativo e Resend operacional
+    const serverEmailFlagEnabled = isBriefingEmailDispatchEnabled();
+    const serverBlocksEmail =
+      params.enforceEmailServerFlag === true
+        ? !serverEmailFlagEnabled
+        : process.env.BRIEFING_EMAIL_DISPATCH_ENABLED === 'false' || (!testDeps && !serverEmailFlagEnabled);
+
+    if (
+      (params.sendEmail || params.emailRequestedBlockedByFlag) &&
+      serverBlocksEmail &&
+      resolvedEmail &&
+      userEditionOptIn
+    ) {
+      return {
+        userId: params.userId,
+        type: params.type,
+        status: 'READY',
+        briefingId,
+        localDate,
+        periodStart,
+        periodEnd,
+        eventsCount: selectedEvents.length,
+        selectedEventIds,
+        itemsVerifiedCount,
+        htmlLength: renderedEmailHtml.length,
+        notificationCreated: notifCreated,
+        emailSent: false,
+        emailSkippedReason: 'EMAIL_FLAG_DISABLED',
+        ...(params.isMissedRecovery ? { isMissedRecovery: true } : {}),
+        recoveredFromStatus,
+      };
+    }
+
     if (!params.sendEmail || !resolvedEmail) {
       return {
         userId: params.userId,
@@ -2632,6 +2847,7 @@ export const briefingEngine = {
         notificationCreated: notifCreated,
         emailSent: false,
         emailSkippedReason: 'DISABLED_OR_NO_EMAIL',
+        ...(params.isMissedRecovery ? { isMissedRecovery: true } : {}),
         recoveredFromStatus,
       };
     }
@@ -2851,6 +3067,7 @@ export const briefingEngine = {
       htmlLength: renderedEmailHtml.length,
       notificationCreated: notifCreated,
       emailSent: true,
+      ...(params.isMissedRecovery ? { isMissedRecovery: true } : {}),
       providerMessageId: sendRes.messageId,
       deliveryStatus: 'ACCEPTED',
       recoveredFromStatus,
@@ -2888,9 +3105,441 @@ export const briefingEngine = {
     return [];
   },
 
+  async getSchedulerState(): Promise<BriefingSchedulerState> {
+    const fallback: BriefingSchedulerState = {
+      paused: false,
+      pauseReason: null,
+      pausedAt: null,
+      pausedBy: null,
+      cursorUserId: null,
+      cursorEditionType: null,
+      cursorLocalDate: null,
+      cursorUpdatedAt: null,
+      lastAutoRunId: null,
+      lastAutoRunAt: null,
+      lastAutoStatus: null,
+      consecutiveFailures: 0,
+      stateAvailable: false,
+    };
+    const d = getDeps();
+    let row: any = null;
+    if (d.isPostgresConfigured()) {
+      try {
+        const res = await d.executeSql(`SELECT public.get_briefing_scheduler_state() AS state`);
+        row = res?.rows?.[0]?.state || null;
+      } catch {
+        row = null;
+      }
+    }
+    if (!row) {
+      try {
+        const sb = d.getServerSupabase() as any;
+        if (sb && typeof sb.rpc === 'function') {
+          const rpcRes = await sb.rpc('get_briefing_scheduler_state');
+          if (!rpcRes?.error && rpcRes?.data) {
+            row = rpcRes.data;
+          }
+        }
+      } catch {}
+    }
+    if (!row || typeof row !== 'object') return fallback;
+    return {
+      paused: Boolean(row.paused),
+      pauseReason: row.pauseReason ? String(row.pauseReason) : null,
+      pausedAt: row.pausedAt ? String(row.pausedAt) : null,
+      pausedBy: row.pausedBy ? String(row.pausedBy) : null,
+      cursorUserId: row.cursorUserId ? String(row.cursorUserId) : null,
+      cursorEditionType: row.cursorEditionType ? String(row.cursorEditionType) : null,
+      cursorLocalDate: row.cursorLocalDate ? String(row.cursorLocalDate) : null,
+      cursorUpdatedAt: row.cursorUpdatedAt ? String(row.cursorUpdatedAt) : null,
+      lastAutoRunId: row.lastAutoRunId ? String(row.lastAutoRunId) : null,
+      lastAutoRunAt: row.lastAutoRunAt ? String(row.lastAutoRunAt) : null,
+      lastAutoStatus: row.lastAutoStatus ? String(row.lastAutoStatus) : null,
+      consecutiveFailures: Number(row.consecutiveFailures || 0),
+      stateAvailable: true,
+    };
+  },
+
+  async setSchedulerPause(params: {
+    paused: boolean;
+    reason?: string | null;
+    actor?: string | null;
+  }): Promise<BriefingSchedulerState> {
+    const d = getDeps();
+    const cleanReason = params.reason ? sanitizeRunErrorMessage(params.reason).slice(0, 200) : null;
+    const cleanActor = params.actor ? String(params.actor).slice(0, 64) : null;
+    let updated = false;
+
+    if (d.isPostgresConfigured()) {
+      try {
+        await d.executeSql(`SELECT public.set_briefing_scheduler_pause($1, $2, $3) AS state`, [
+          Boolean(params.paused),
+          cleanReason,
+          cleanActor,
+        ]);
+        updated = true;
+      } catch (err: any) {
+        if (!isMissingRelationError(err) && err?.code !== '42883') {
+          throw err;
+        }
+      }
+    }
+
+    if (!updated) {
+      const sb = d.getServerSupabase() as any;
+      if (sb && typeof sb.rpc === 'function') {
+        const rpcRes = await sb.rpc('set_briefing_scheduler_pause', {
+          p_paused: Boolean(params.paused),
+          p_reason: cleanReason,
+          p_actor: cleanActor,
+        });
+        if (rpcRes?.error) {
+          throw new Error(
+            rpcRes.error.message ||
+              'Tabela/RPC internal.briefing_scheduler_state ausente. Aplique a migração V2.5.3.'
+          );
+        }
+        updated = true;
+      }
+    }
+
+    if (!updated) {
+      throw new Error('SCHEDULER_STATE_MIGRATION_REQUIRED');
+    }
+    return this.getSchedulerState();
+  },
+
+  async updateSchedulerCheckpoint(params: {
+    cursorUserId?: string | null;
+    cursorEditionType?: string | null;
+    cursorLocalDate?: string | null;
+    clearCursor?: boolean;
+    lastAutoRunId?: string | null;
+    lastAutoStatus?: 'OK' | 'PARTIAL' | 'FAILED' | 'PAUSED' | 'LOCKED' | 'DRY_RUN' | null;
+    consecutiveFailures?: number | null;
+  }): Promise<void> {
+    const d = getDeps();
+    if (d.isPostgresConfigured()) {
+      try {
+        await d.executeSql(
+          `SELECT public.update_briefing_scheduler_checkpoint($1, $2, $3::date, $4, $5, $6, $7)`,
+          [
+            params.cursorUserId ?? null,
+            params.cursorEditionType ?? null,
+            params.cursorLocalDate ?? null,
+            Boolean(params.clearCursor),
+            params.lastAutoRunId ?? null,
+            params.lastAutoStatus ?? null,
+            params.consecutiveFailures ?? null,
+          ]
+        );
+        return;
+      } catch {
+        return;
+      }
+    }
+    try {
+      const sb = d.getServerSupabase() as any;
+      if (sb && typeof sb.rpc === 'function') {
+        await sb.rpc('update_briefing_scheduler_checkpoint', {
+          p_cursor_user_id: params.cursorUserId ?? null,
+          p_cursor_edition_type: params.cursorEditionType ?? null,
+          p_cursor_local_date: params.cursorLocalDate ?? null,
+          p_clear_cursor: Boolean(params.clearCursor),
+          p_last_auto_run_id: params.lastAutoRunId ?? null,
+          p_last_auto_status: params.lastAutoStatus ?? null,
+          p_consecutive_failures: params.consecutiveFailures ?? null,
+        });
+      }
+    } catch {}
+  },
+
+  async resetSchedulerCursor(): Promise<BriefingSchedulerState> {
+    await this.updateSchedulerCheckpoint({ clearCursor: true });
+    return this.getSchedulerState();
+  },
+
+  /**
+   * Reprocessamento administrativo controlado de briefings com status FAILED (ou GENERATING travado > 15 min).
+   * Por padrão nunca dispara e-mails (sendEmail=false) salvo liberação explícita no servidor.
+   */
+  async retryFailedBriefings(options?: {
+    limit?: number;
+    dryRun?: boolean;
+    sendEmail?: boolean;
+    enforceEmailServerFlag?: boolean;
+    referenceDate?: Date;
+    triggerSource?: string;
+  }): Promise<{
+    dryRun: boolean;
+    matchedCount: number;
+    processed: number;
+    recovered: number;
+    failed: number;
+    skipped: number;
+    results: GenerateBriefingResult[];
+  }> {
+    const startedMs = Date.now();
+    const startedAt = new Date(startedMs).toISOString();
+    const refDate = options?.referenceDate || new Date();
+    const isDryRun = Boolean(options?.dryRun);
+    const limit = Math.max(1, Math.min(25, Number(options?.limit ?? 10) || 10));
+    const effectiveSendEmail =
+      !isDryRun && Boolean(options?.sendEmail) && isBriefingEmailDispatchEnabled();
+
+    const d = getDeps();
+    const supabase = d.getServerSupabase() as any;
+    const staleCutoffIso = new Date(refDate.getTime() - STALE_GENERATING_MS).toISOString();
+    const maxLookbackIso = new Date(refDate.getTime() - 7 * 86400 * 1000).toISOString();
+
+    let candidates: Array<{ id: string; user_id: string; type: string; local_date: string | null; status: string; updated_at: string | null }> = [];
+    if (d.isPostgresConfigured()) {
+      try {
+        const res = await d.executeSql(
+          `SELECT id::text AS id, user_id::text AS user_id, type, local_date::text AS local_date, status, updated_at::text AS updated_at
+             FROM public.briefings
+            WHERE COALESCE(created_at, updated_at, scheduled_for) >= $1::timestamptz
+              AND (
+                UPPER(status) = 'FAILED'
+                OR (UPPER(status) = 'GENERATING' AND updated_at < $2::timestamptz)
+              )
+            ORDER BY updated_at DESC
+            LIMIT $3`,
+          [maxLookbackIso, staleCutoffIso, limit]
+        );
+        candidates = res?.rows || [];
+      } catch {}
+    }
+
+    if (candidates.length === 0 && supabase) {
+      try {
+        const { data } = await supabase
+          .from('briefings')
+          .select('id, user_id, type, local_date, status, updated_at')
+          .order('updated_at', { ascending: false })
+          .limit(100);
+        const staleMs = Date.parse(staleCutoffIso);
+        candidates = (data || [])
+          .filter((b: any) => {
+            const st = String(b?.status || '').toUpperCase();
+            if (st === 'FAILED') return true;
+            if (st === 'GENERATING' && b?.updated_at) {
+              return Date.parse(String(b.updated_at)) < staleMs;
+            }
+            return false;
+          })
+          .slice(0, limit);
+      } catch {}
+    }
+
+    const pool =
+      candidates.length > 0 ? await this.prefetchEventPool({ referenceDate: refDate }).catch(() => undefined) : undefined;
+
+    const results: GenerateBriefingResult[] = [];
+    let recovered = 0;
+    let failed = 0;
+    let skipped = 0;
+
+    for (const c of candidates) {
+      const editionType: BriefingEditionType =
+        String(c.type || '').toUpperCase() === 'EVENING' ? 'EVENING' : 'MORNING';
+      let targetRefDate = refDate;
+      if (c.local_date) {
+        const parsed = new Date(`${String(c.local_date).slice(0, 10)}T12:00:00.000Z`);
+        if (!Number.isNaN(parsed.getTime())) {
+          targetRefDate = parsed;
+        }
+      }
+      try {
+        const r = await this.generateForUser({
+          userId: String(c.user_id),
+          type: editionType,
+          sendEmail: effectiveSendEmail,
+          dryRun: isDryRun,
+          respectScheduleWindow: false,
+          referenceDate: targetRefDate,
+          enforceEmailServerFlag: options?.enforceEmailServerFlag ?? true,
+          prefetchedEventPool: pool,
+        });
+        results.push(r);
+        if (r.status === 'READY' || r.status === 'SENT') recovered++;
+        else if (r.status === 'FAILED') failed++;
+        else skipped++;
+      } catch (err: any) {
+        failed++;
+        results.push({
+          userId: String(c.user_id),
+          type: editionType,
+          status: 'FAILED',
+          briefingId: String(c.id),
+          eventsCount: 0,
+          error: sanitizeRunErrorMessage(err?.message || 'Erro ao reprocessar briefing.'),
+        });
+      }
+    }
+
+    if (!isDryRun && candidates.length > 0) {
+      const brParts = getZonedDateParts(refDate, DEFAULT_BRIEFING_TIMEZONE);
+      this.recordRunLog({
+        mode: 'BATCH_CYCLE',
+        type: 'AUTO',
+        localDate: brParts.localDate,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        durationMs: Date.now() - startedMs,
+        eligibleUsers: candidates.length,
+        ready: recovered,
+        sent: results.filter((r) => r.status === 'SENT').length,
+        skippedDuplicates: results.filter((r) => r.status === 'SKIPPED_DUPLICATE').length,
+        skippedNoEvents: results.filter((r) => r.status === 'SKIPPED_NO_EVENTS').length,
+        skippedDisabled: results.filter((r) => r.status === 'SKIPPED_DISABLED').length,
+        failed,
+        locked: false,
+        sendEmail: effectiveSendEmail,
+        respectScheduleWindow: false,
+        dryRun: false,
+        triggerSource: options?.triggerSource || 'ADMIN_RETRY_FAILED',
+      });
+    }
+
+    return {
+      dryRun: isDryRun,
+      matchedCount: candidates.length,
+      processed: results.length,
+      recovered,
+      failed,
+      skipped,
+      results,
+    };
+  },
+
+  /**
+   * Reconcilia/retenta entregas Resend recuperáveis (status='FAILED' com next_retry_at vencido
+   * e attempt_count < max_attempts). Bloqueado fail-closed salvo se BRIEFING_EMAIL_DISPATCH_ENABLED='true'.
+   */
+  async retryPendingEmailDeliveries(options?: {
+    limit?: number;
+    dryRun?: boolean;
+    referenceDate?: Date;
+  }): Promise<{
+    blockedByEmailFlag: boolean;
+    dryRun: boolean;
+    attempted: number;
+    accepted: number;
+    failedPermanent: number;
+    failedRetryable: number;
+  }> {
+    if (!isBriefingEmailDispatchEnabled()) {
+      return {
+        blockedByEmailFlag: true,
+        dryRun: Boolean(options?.dryRun),
+        attempted: 0,
+        accepted: 0,
+        failedPermanent: 0,
+        failedRetryable: 0,
+      };
+    }
+
+    const d = getDeps();
+    const isDryRun = Boolean(options?.dryRun);
+    const limit = Math.max(1, Math.min(20, Number(options?.limit ?? 10) || 10));
+    const refDate = options?.referenceDate || new Date();
+
+    if (!d.isPostgresConfigured()) {
+      return {
+        blockedByEmailFlag: false,
+        dryRun: isDryRun,
+        attempted: 0,
+        accepted: 0,
+        failedPermanent: 0,
+        failedRetryable: 0,
+      };
+    }
+
+    let dueRows: Array<{
+      briefing_id: string;
+      user_id: string;
+      edition_type: string;
+      local_date: string | null;
+    }> = [];
+    try {
+      const res = await d.executeSql(
+        `SELECT d.briefing_id::text AS briefing_id,
+                d.user_id::text AS user_id,
+                d.edition_type,
+                b.local_date::text AS local_date
+           FROM internal.briefing_email_deliveries d
+           LEFT JOIN public.briefings b ON b.id = d.briefing_id
+          WHERE d.status = 'FAILED'
+            AND d.attempt_count < d.max_attempts
+            AND d.next_retry_at IS NOT NULL
+            AND d.next_retry_at <= $1::timestamptz
+          ORDER BY d.next_retry_at ASC
+          LIMIT $2`,
+        [refDate.toISOString(), limit]
+      );
+      dueRows = res?.rows || [];
+    } catch {
+      dueRows = [];
+    }
+
+    if (isDryRun || dueRows.length === 0) {
+      return {
+        blockedByEmailFlag: false,
+        dryRun: isDryRun,
+        attempted: dueRows.length,
+        accepted: 0,
+        failedPermanent: 0,
+        failedRetryable: 0,
+      };
+    }
+
+    let accepted = 0;
+    let failedPermanent = 0;
+    let failedRetryable = 0;
+
+    for (const row of dueRows) {
+      const editionType: BriefingEditionType =
+        String(row.edition_type || '').toUpperCase() === 'EVENING' ? 'EVENING' : 'MORNING';
+      let targetRefDate = refDate;
+      if (row.local_date) {
+        const parsed = new Date(`${String(row.local_date).slice(0, 10)}T12:00:00.000Z`);
+        if (!Number.isNaN(parsed.getTime())) {
+          targetRefDate = parsed;
+        }
+      }
+      const r = await this.generateForUser({
+        userId: String(row.user_id),
+        type: editionType,
+        sendEmail: true,
+        dryRun: false,
+        respectScheduleWindow: false,
+        referenceDate: targetRefDate,
+        enforceEmailServerFlag: true,
+      });
+      if (r.emailSent || r.status === 'SENT') {
+        accepted++;
+      } else {
+        const after = await getDeliveryRecord(String(row.briefing_id));
+        if (after?.next_retry_at) failedRetryable++;
+        else failedPermanent++;
+      }
+    }
+
+    return {
+      blockedByEmailFlag: false,
+      dryRun: false,
+      attempted: dueRows.length,
+      accepted,
+      failedPermanent,
+      failedRetryable,
+    };
+  },
+
   /**
    * Executa um ciclo completo de geração para usuários elegíveis (MORNING, EVENING ou AUTO multi-fuso),
-   * com proteção por trava distribuída persistente fail-closed, maxUsers, timeBudgetMs (<= 45s) e dryRun.
+   * com fila justa/determinística, cursor/checkpoint, recuperação limitada de edições perdidas,
+   * isolamento de falhas por usuário, trava distribuída fail-closed, maxUsers e timeBudgetMs (<= 45s).
    */
   async runGenerationCycle(options: {
     type: BriefingBatchType;
@@ -2900,6 +3549,13 @@ export const briefingEngine = {
     respectScheduleWindow?: boolean;
     maxUsers?: number;
     timeBudgetMs?: number;
+    cursor?: string | null;
+    useCheckpoint?: boolean;
+    recoverMissedEditions?: boolean;
+    missedRecoveryMaxAgeHours?: number;
+    triggerSource?: string;
+    enforceEmailServerFlag?: boolean;
+    emailRequestedBlockedByFlag?: boolean;
   }): Promise<{
     locked?: boolean;
     lockKey?: string;
@@ -2907,6 +3563,10 @@ export const briefingEngine = {
     localDate?: string;
     durationMs: number;
     stoppedByTimeBudget?: boolean;
+    hasMore?: boolean;
+    nextCursor?: string | null;
+    remainingCount?: number;
+    missedRecovered?: number;
     consideredUsers: number;
     eligibleUsers: number;
     eligibleTotalUsers?: number;
@@ -2945,6 +3605,17 @@ export const briefingEngine = {
       options.maxUsers !== undefined && Number.isFinite(Number(options.maxUsers))
         ? Math.max(1, Math.floor(Number(options.maxUsers)))
         : undefined;
+    const recoverMissedEditions = Boolean(options.recoverMissedEditions);
+    const missedRecoveryHours = Math.max(
+      6,
+      Math.min(
+        MAX_MISSED_RECOVERY_MAX_AGE_HOURS,
+        Number(options.missedRecoveryMaxAgeHours ?? DEFAULT_MISSED_RECOVERY_MAX_AGE_HOURS) ||
+          DEFAULT_MISSED_RECOVERY_MAX_AGE_HOURS
+      )
+    );
+    const explicitCursor = options.cursor ? String(options.cursor).trim() : null;
+    const shouldUseCheckpoint = Boolean(options.useCheckpoint);
 
     // Em modo dryRun não adquire trava mutante nem grava no banco
     const lock = isDryRun
@@ -2972,11 +3643,13 @@ export const briefingEngine = {
           skippedDuplicates: 0,
           skippedNoEvents: 0,
           skippedDisabled: 0,
+          missedRecovered: 0,
           failed: 0,
           locked: true,
           sendEmail: effectiveSendEmail,
           respectScheduleWindow: Boolean(options.respectScheduleWindow),
           dryRun: isDryRun,
+          triggerSource: options.triggerSource,
           error: `Ciclo concorrente bloqueado (${lock.lockKey}).`,
         },
         { skipDbPersist: true }
@@ -2991,6 +3664,10 @@ export const briefingEngine = {
         localDate: brParts.localDate,
         durationMs,
         stoppedByTimeBudget: false,
+        hasMore: false,
+        nextCursor: null,
+        remainingCount: 0,
+        missedRecovered: 0,
         consideredUsers: 0,
         eligibleUsers: 0,
         eligibleTotalUsers: 0,
@@ -3019,11 +3696,15 @@ export const briefingEngine = {
       type CycleTask = {
         user: EligibleBriefingUser;
         edition: BriefingEditionType;
+        targetRefDate: Date;
+        targetLocalDate: string;
+        isMissedRecovery: boolean;
+        priority: 0 | 1;
         rawSettings?: any;
         accessDecision?: { allowed: boolean; reason?: string };
       };
 
-      const tasks: CycleTask[] = [];
+      const candidateTasks: CycleTask[] = [];
       let consideredUsers = 0;
       let blockedUsers = 0;
       const blockedReasons: Record<string, number> = {};
@@ -3053,37 +3734,74 @@ export const briefingEngine = {
               skippedDisabled++;
               continue;
             }
-            if (!u.weekendEdition && isWeekendInTimezone(refDate, u.timezone)) {
-              addBlockedReason('WEEKEND_DISABLED');
-              skippedDisabled++;
-              continue;
-            }
 
+            const todayParts = getZonedDateParts(refDate, u.timezone);
+            const weekendToday = !u.weekendEdition && isWeekendInTimezone(refDate, u.timezone);
             let queuedForUser = 0;
             let disabledEditions = 0;
+            let weekendBlockedCount = 0;
             const editions: BriefingEditionType[] = ['MORNING', 'EVENING'];
+
             for (const edition of editions) {
               const editionEmailOn = edition === 'EVENING' ? u.eveningEnabled : u.morningEnabled;
               if (!editionEmailOn && !u.inAppEnabled) {
                 disabledEditions++;
                 continue;
               }
-              if (options.respectScheduleWindow !== false && !isUserWithinScheduleWindow(u, edition, refDate)) {
-                continue;
+
+              const withinTodayWindow =
+                options.respectScheduleWindow === false ||
+                isUserWithinScheduleWindow(u, edition, refDate);
+
+              if (withinTodayWindow) {
+                if (weekendToday) {
+                  weekendBlockedCount++;
+                } else {
+                  candidateTasks.push({
+                    user: u,
+                    edition,
+                    targetRefDate: refDate,
+                    targetLocalDate: todayParts.localDate,
+                    isMissedRecovery: false,
+                    priority: 0,
+                    rawSettings: rawSettingsByUser.get(u.userId),
+                    accessDecision: accessDecision || { allowed: true },
+                  });
+                  queuedForUser++;
+                }
               }
-              tasks.push({
-                user: u,
-                edition,
-                rawSettings: rawSettingsByUser.get(u.userId),
-                accessDecision: accessDecision || { allowed: true },
-              });
-              queuedForUser++;
+
+              if (recoverMissedEditions && !withinTodayWindow) {
+                const missed = evaluateMissedEditionCandidate(
+                  u,
+                  edition,
+                  refDate,
+                  missedRecoveryHours
+                );
+                if (missed.eligible && missed.missedReferenceDate && missed.missedLocalDate) {
+                  candidateTasks.push({
+                    user: u,
+                    edition,
+                    targetRefDate: missed.missedReferenceDate,
+                    targetLocalDate: missed.missedLocalDate,
+                    isMissedRecovery: true,
+                    priority: 1,
+                    rawSettings: rawSettingsByUser.get(u.userId),
+                    accessDecision: accessDecision || { allowed: true },
+                  });
+                  queuedForUser++;
+                }
+              }
             }
 
             if (queuedForUser === 0) {
-              addBlockedReason(
-                disabledEditions === editions.length ? 'ALL_CHANNELS_DISABLED' : 'OUTSIDE_SCHEDULE_WINDOW'
-              );
+              if (disabledEditions === editions.length) {
+                addBlockedReason('ALL_CHANNELS_DISABLED');
+              } else if (weekendBlockedCount > 0) {
+                addBlockedReason('WEEKEND_DISABLED');
+              } else {
+                addBlockedReason('OUTSIDE_SCHEDULE_WINDOW');
+              }
               skippedDisabled++;
             }
           }
@@ -3104,15 +3822,169 @@ export const briefingEngine = {
         skippedDisabled += listDiag.blockedUsers;
 
         for (const u of eligible) {
-          tasks.push({
+          const todayParts = getZonedDateParts(refDate, u.timezone);
+          candidateTasks.push({
             user: u,
             edition: options.type,
+            targetRefDate: refDate,
+            targetLocalDate: todayParts.localDate,
+            isMissedRecovery: false,
+            priority: 0,
             accessDecision: { allowed: true },
           });
         }
       }
 
-      const cappedTasks = maxUsers !== undefined ? tasks.slice(0, maxUsers) : tasks;
+      // Ordenação determinística para fila justa e cursor estável:
+      // 1) Edições do dia atual (priority 0) antes de recuperação de edições perdidas (priority 1)
+      // 2) userId ascendente
+      // 3) MORNING antes de EVENING
+      candidateTasks.sort((a, b) => {
+        if (a.priority !== b.priority) return a.priority - b.priority;
+        const uidCmp = a.user.userId.localeCompare(b.user.userId);
+        if (uidCmp !== 0) return uidCmp;
+        return a.edition === b.edition ? 0 : a.edition === 'MORNING' ? -1 : 1;
+      });
+
+      // Prefetch único de slots já existentes em public.briefings para:
+      // - Evitar starvation filtrando slots já entregues quando paginando com cursor/maxUsers
+      // - Nunca recuperar uma edição antiga se o usuário já recebeu essa edição hoje ou na data perdida
+      // - Coletar event_ids recentes enviados ao usuário para evitar repetição em recuperação
+      const deliveredSlotKeys = new Set<string>();
+      const deliveredUserEditionDates = new Map<string, Set<string>>();
+      const recentDeliveredBriefingIdsByUser = new Map<string, string[]>();
+
+      if (candidateTasks.length > 0 && supabase) {
+        try {
+          const candidateUserIds = Array.from(new Set(candidateTasks.map((t) => t.user.userId)));
+          const lookbackDate = shiftLocalDate(brParts.localDate, -2);
+          const recentCutoffIso = new Date(refDate.getTime() - 24 * 3600 * 1000).toISOString();
+
+          for (const chunk of chunkArray(candidateUserIds, 100)) {
+            const { data: bRows, error: bErr } = await (supabase as any)
+              .from('briefings')
+              .select('id, user_id, type, local_date, status, updated_at')
+              .in('user_id', chunk)
+              .gte('local_date', lookbackDate);
+
+            if (!bErr && Array.isArray(bRows)) {
+              for (const row of bRows) {
+                const uid = String(row.user_id || '');
+                const bType = String(row.type || '').toUpperCase();
+                const bDate = row.local_date ? String(row.local_date).slice(0, 10) : '';
+                const bStatus = String(row.status || '').toUpperCase();
+                const updMs = row.updated_at ? Date.parse(String(row.updated_at)) : 0;
+                const isFreshGenerating =
+                  bStatus === 'GENERATING' && updMs > 0 && refDate.getTime() - updMs <= STALE_GENERATING_MS;
+
+                if (bStatus === 'READY' || bStatus === 'SENT' || isFreshGenerating) {
+                  if (uid && bType && bDate) {
+                    deliveredSlotKeys.add(`${uid}:${bType}:${bDate}`);
+                    const dateSet = deliveredUserEditionDates.get(`${uid}:${bType}`) || new Set<string>();
+                    dateSet.add(bDate);
+                    deliveredUserEditionDates.set(`${uid}:${bType}`, dateSet);
+                  }
+                  if (row.id && (bStatus === 'READY' || bStatus === 'SENT')) {
+                    const updatedRecent = updMs === 0 || updMs >= Date.parse(recentCutoffIso);
+                    if (updatedRecent) {
+                      const list = recentDeliveredBriefingIdsByUser.get(uid) || [];
+                      list.push(String(row.id));
+                      recentDeliveredBriefingIdsByUser.set(uid, list);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } catch {}
+      }
+
+      // Filtrar recuperações de edições perdidas que conflitem com entrega já concluída na data perdida ou hoje
+      const filteredTasks = candidateTasks.filter((t) => {
+        if (!t.isMissedRecovery) return true;
+        const missedKey = `${t.user.userId}:${t.edition}:${t.targetLocalDate}`;
+        if (deliveredSlotKeys.has(missedKey)) return false;
+        const todayDate = getZonedDateParts(refDate, t.user.timezone).localDate;
+        const deliveredDates = deliveredUserEditionDates.get(`${t.user.userId}:${t.edition}`);
+        if (deliveredDates && (deliveredDates.has(todayDate) || deliveredDates.has(t.targetLocalDate))) {
+          return false;
+        }
+        return true;
+      });
+
+      // Se houver recuperação de edição perdida, buscar event_ids já entregues recentemente em 1 query em briefing_items
+      const excludeEventsByUser = new Map<string, string[]>();
+      const missedRecoveryUsers = Array.from(
+        new Set(filteredTasks.filter((t) => t.isMissedRecovery).map((t) => t.user.userId))
+      );
+      if (missedRecoveryUsers.length > 0 && supabase) {
+        const recentBriefingIdToUser = new Map<string, string>();
+        const bIds: string[] = [];
+        for (const uid of missedRecoveryUsers) {
+          for (const bid of recentDeliveredBriefingIdsByUser.get(uid) || []) {
+            bIds.push(bid);
+            recentBriefingIdToUser.set(bid, uid);
+          }
+        }
+        if (bIds.length > 0) {
+          try {
+            const { data: itemRows } = await (supabase as any)
+              .from('briefing_items')
+              .select('briefing_id, event_id')
+              .in('briefing_id', bIds);
+            for (const ir of itemRows || []) {
+              const uid = recentBriefingIdToUser.get(String(ir.briefing_id || ''));
+              if (uid && ir.event_id) {
+                const list = excludeEventsByUser.get(uid) || [];
+                const eid = String(ir.event_id);
+                if (!list.includes(eid)) list.push(eid);
+                excludeEventsByUser.set(uid, list);
+              }
+            }
+          } catch {}
+        }
+      }
+
+      // Aplicar fila justa: se houver cursor/checkpoint ou maxUsers, priorizar pendentes ainda não entregues
+      const useFairQueue = Boolean(explicitCursor || shouldUseCheckpoint || maxUsers !== undefined);
+      let queueTasks = filteredTasks;
+      if (useFairQueue && deliveredSlotKeys.size > 0) {
+        const actionable = filteredTasks.filter(
+          (t) => !deliveredSlotKeys.has(`${t.user.userId}:${t.edition}:${t.targetLocalDate}`)
+        );
+        if (actionable.length > 0) {
+          queueTasks = actionable;
+        } else if (explicitCursor) {
+          queueTasks = [];
+        }
+      }
+
+      // Carregar checkpoint persistente quando useCheckpoint=true e cursor não foi explicitado
+      let activeCursor = explicitCursor;
+      let cursorFromCheckpoint = false;
+      if (!activeCursor && shouldUseCheckpoint) {
+        const schedState = await this.getSchedulerState();
+        if (schedState.cursorUserId) {
+          activeCursor = schedState.cursorUserId;
+          cursorFromCheckpoint = true;
+        }
+      }
+
+      let cursorAppliedTasks = queueTasks;
+      if (activeCursor && queueTasks.length > 0) {
+        const afterCursor = queueTasks.filter((t) => t.user.userId.localeCompare(activeCursor!) > 0);
+        if (afterCursor.length > 0) {
+          cursorAppliedTasks = afterCursor;
+        } else if (cursorFromCheckpoint) {
+          // Checkpoint chegou ao fim da fila anterior: reinicia com segurança a partir do início
+          cursorAppliedTasks = queueTasks;
+        } else {
+          cursorAppliedTasks = [];
+        }
+      }
+
+      const cappedTasks =
+        maxUsers !== undefined ? cursorAppliedTasks.slice(0, maxUsers) : cursorAppliedTasks;
 
       const prefetchedEventPool =
         cappedTasks.length > 0 || isDryRun
@@ -3127,9 +3999,11 @@ export const briefingEngine = {
       let sent = 0;
       let skippedDuplicates = 0;
       let skippedNoEvents = 0;
+      let missedRecovered = 0;
       let failed = 0;
       let emailsDispatched = 0;
       let stoppedByTimeBudget = false;
+      let lastProcessedUserId: string | null = null;
 
       for (let i = 0; i < cappedTasks.length; i++) {
         if (i > 0 && Date.now() - startedMs >= effectiveBudgetMs - 1500) {
@@ -3138,30 +4012,52 @@ export const briefingEngine = {
         }
         const task = cappedTasks[i];
         const u = task.user;
-        const res = await this.generateForUser({
-          userId: u.userId,
-          type: task.edition,
-          briefingEmail: u.email,
-          sendEmail: effectiveSendEmail,
-          dryRun: isDryRun,
-          referenceDate: refDate,
-          timezone: u.timezone,
-          morningTime: u.morningTime,
-          eveningTime: u.eveningTime,
-          prefetchedEventPool,
-          prefetchedAccessDecision: task.accessDecision,
-          prefetchedSchedulePrefs: {
+        let res: GenerateBriefingResult;
+        try {
+          res = await this.generateForUser({
+            userId: u.userId,
+            type: task.edition,
+            briefingEmail: u.email,
+            sendEmail: effectiveSendEmail,
+            dryRun: isDryRun,
+            referenceDate: task.targetRefDate,
             timezone: u.timezone,
             morningTime: u.morningTime,
             eveningTime: u.eveningTime,
-            morningEnabled: u.morningEnabled,
-            eveningEnabled: u.eveningEnabled,
-            inAppEnabled: u.inAppEnabled,
-            weekendEdition: u.weekendEdition,
-            briefingEmail: u.email,
-            rawSettings: task.rawSettings || null,
-          },
-        });
+            excludeEventIds: task.isMissedRecovery ? excludeEventsByUser.get(u.userId) : undefined,
+            isMissedRecovery: task.isMissedRecovery,
+            enforceEmailServerFlag: options.enforceEmailServerFlag,
+            emailRequestedBlockedByFlag: options.emailRequestedBlockedByFlag,
+            prefetchedEventPool,
+            prefetchedAccessDecision: task.accessDecision,
+            prefetchedSchedulePrefs: {
+              timezone: u.timezone,
+              morningTime: u.morningTime,
+              eveningTime: u.eveningTime,
+              morningEnabled: u.morningEnabled,
+              eveningEnabled: u.eveningEnabled,
+              inAppEnabled: u.inAppEnabled,
+              weekendEdition: u.weekendEdition,
+              briefingEmail: u.email,
+              rawSettings: task.rawSettings || null,
+            },
+          });
+        } catch (userErr: any) {
+          res = {
+            userId: u.userId,
+            type: task.edition,
+            status: 'FAILED',
+            ...(isDryRun ? { dryRun: true } : {}),
+            ...(task.isMissedRecovery ? { isMissedRecovery: true } : {}),
+            localDate: task.targetLocalDate,
+            eventsCount: 0,
+            error: sanitizeRunErrorMessage(
+              userErr?.message || 'Exceção inesperada isolada ao gerar briefing para usuário.'
+            ),
+          };
+        }
+
+        lastProcessedUserId = u.userId;
         results.push(res);
 
         if (Array.isArray(res.selectedEventIds)) {
@@ -3173,11 +4069,17 @@ export const briefingEngine = {
           emailsDispatched++;
         }
 
-        if (res.status === 'READY') ready++;
-        else if (res.status === 'SENT') sent++;
-        else if (res.status === 'SKIPPED_DUPLICATE') skippedDuplicates++;
-        else if (res.status === 'SKIPPED_NO_EVENTS') skippedNoEvents++;
-        else if (res.status === 'SKIPPED_DISABLED') {
+        if (res.status === 'READY') {
+          ready++;
+          if (task.isMissedRecovery) missedRecovered++;
+        } else if (res.status === 'SENT') {
+          sent++;
+          if (task.isMissedRecovery) missedRecovered++;
+        } else if (res.status === 'SKIPPED_DUPLICATE') {
+          skippedDuplicates++;
+        } else if (res.status === 'SKIPPED_NO_EVENTS') {
+          skippedNoEvents++;
+        } else if (res.status === 'SKIPPED_DISABLED') {
           skippedDisabled++;
           addBlockedReason(res.accessBlockedReason || 'ACCESS_BLOCKED');
         } else if (res.status === 'FAILED') {
@@ -3188,6 +4090,11 @@ export const briefingEngine = {
           }
         }
       }
+
+      const remainingAfterStop = Math.max(0, cursorAppliedTasks.length - results.length);
+      const hasMore =
+        remainingAfterStop > 0 && (stoppedByTimeBudget || (maxUsers !== undefined && results.length >= maxUsers));
+      const nextCursor = hasMore && lastProcessedUserId ? lastProcessedUserId : null;
 
       const durationMs = Date.now() - startedMs;
       const successEntry = this.recordRunLog(
@@ -3204,18 +4111,40 @@ export const briefingEngine = {
           skippedDuplicates,
           skippedNoEvents,
           skippedDisabled,
+          missedRecovered,
           failed,
           locked: false,
           sendEmail: effectiveSendEmail,
           respectScheduleWindow: Boolean(options.respectScheduleWindow),
           dryRun: isDryRun,
           stoppedByTimeBudget,
+          hasMore,
+          nextCursor,
+          triggerSource: options.triggerSource,
           maxUsers,
         },
         { skipDbPersist: true }
       );
       if (!isDryRun) {
         await persistJobRunToStore(successEntry);
+        if (shouldUseCheckpoint || options.triggerSource === 'GITHUB_ACTIONS') {
+          const prevState = await this.getSchedulerState();
+          const allFailed = failed > 0 && ready === 0 && sent === 0;
+          const autoStatus: 'OK' | 'PARTIAL' | 'FAILED' = allFailed
+            ? 'FAILED'
+            : failed > 0 || stoppedByTimeBudget
+              ? 'PARTIAL'
+              : 'OK';
+          await this.updateSchedulerCheckpoint({
+            cursorUserId: hasMore && nextCursor ? nextCursor : null,
+            cursorEditionType: hasMore ? String(options.type) : null,
+            cursorLocalDate: hasMore ? brParts.localDate : null,
+            clearCursor: !hasMore,
+            lastAutoRunId: successEntry.runId,
+            lastAutoStatus: autoStatus,
+            consecutiveFailures: allFailed ? prevState.consecutiveFailures + 1 : 0,
+          });
+        }
       }
 
       return {
@@ -3225,9 +4154,13 @@ export const briefingEngine = {
         localDate: brParts.localDate,
         durationMs,
         stoppedByTimeBudget,
+        hasMore,
+        nextCursor,
+        remainingCount: remainingAfterStop,
+        missedRecovered,
         consideredUsers,
         eligibleUsers: cappedTasks.length,
-        eligibleTotalUsers: tasks.length,
+        eligibleTotalUsers: cursorAppliedTasks.length,
         blockedUsers,
         blockedReasons,
         poolEventsCount,
@@ -3259,17 +4192,27 @@ export const briefingEngine = {
           skippedDuplicates: 0,
           skippedNoEvents: 0,
           skippedDisabled: 0,
+          missedRecovered: 0,
           failed: 1,
           locked: false,
           sendEmail: effectiveSendEmail,
           respectScheduleWindow: Boolean(options.respectScheduleWindow),
           dryRun: isDryRun,
+          triggerSource: options.triggerSource,
           error: err?.message || 'Erro no ciclo de geração.',
         },
         { skipDbPersist: true }
       );
       if (!isDryRun) {
         await persistJobRunToStore(failedEntry);
+        if (shouldUseCheckpoint || options.triggerSource === 'GITHUB_ACTIONS') {
+          const prevState = await this.getSchedulerState();
+          await this.updateSchedulerCheckpoint({
+            lastAutoRunId: failedEntry.runId,
+            lastAutoStatus: 'FAILED',
+            consecutiveFailures: prevState.consecutiveFailures + 1,
+          });
+        }
       }
       throw err;
     } finally {

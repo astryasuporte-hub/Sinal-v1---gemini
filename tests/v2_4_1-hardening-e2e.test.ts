@@ -604,16 +604,23 @@ async function run() {
       },
       getServerSupabase: () => ({}) as any,
     });
+    const prevAutoV241 = process.env.BRIEFING_AUTOMATION_ENABLED;
+    process.env.BRIEFING_AUTOMATION_ENABLED = 'true';
     const res503 = createMockRes();
-    await generateBriefingsHandler(
-      {
-        method: 'POST',
-        url: '/api/notifications/generate-briefings',
-        headers: { authorization: 'Bearer v241-cron-secret' },
-        body: { type: 'MORNING', referenceDate: '2026-11-23T10:00:00.000Z' },
-      },
-      res503
-    );
+    try {
+      await generateBriefingsHandler(
+        {
+          method: 'POST',
+          url: '/api/notifications/generate-briefings',
+          headers: { authorization: 'Bearer v241-cron-secret' },
+          body: { type: 'MORNING', dryRun: false, referenceDate: '2026-11-23T10:00:00.000Z' },
+        },
+        res503
+      );
+    } finally {
+      if (prevAutoV241 === undefined) delete process.env.BRIEFING_AUTOMATION_ENABLED;
+      else process.env.BRIEFING_AUTOMATION_ENABLED = prevAutoV241;
+    }
     assert(
       res503.statusCode === 503 && res503.json()?.error === 'BRIEFING_LOCK_STORE_UNAVAILABLE',
       'POST /api/notifications/generate-briefings retorna HTTP 503 BRIEFING_LOCK_STORE_UNAVAILABLE quando lock store falha',

@@ -1091,6 +1091,52 @@ export const adminService = {
       };
     }
   },
+
+  /**
+   * Executa ações administrativas de governança no agendador de briefings (pause, resume, reset_cursor, retry_failed_briefings).
+   */
+  async runBriefingOpsAction(payload: {
+    action: 'pause' | 'resume' | 'reset_cursor' | 'retry_failed_briefings';
+    reason?: string;
+    dryRun?: boolean;
+    confirm?: boolean;
+    limit?: number;
+  }): Promise<{
+    success: boolean;
+    result?: BriefingOpsActionResultDto;
+    error?: string;
+  }> {
+    try {
+      const headers = await this.getAdminAuthHeaders();
+      if (!headers.Authorization) {
+        return {
+          success: false,
+          error: 'UNAUTHORIZED: Sessão administrativa ausente ou expirada. Faça login novamente.',
+        };
+      }
+      const resp = await fetch('/api/admin/briefings-ops', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        return {
+          success: false,
+          error:
+            data?.message ||
+            data?.error ||
+            `Falha ao executar ação operacional de briefings (HTTP ${resp.status}).`,
+        };
+      }
+      return { success: true, result: data as BriefingOpsActionResultDto };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Erro de conexão ao acionar governança do agendador.',
+      };
+    }
+  },
 };
 
 export interface OutboxStatsDto {
@@ -1253,6 +1299,15 @@ export function formatOutboxErrorMessage(rawError?: string | null): string {
   if (upper.includes('PRESERVED_BY_EDITORIAL_RELEVANCE') || upper.includes('PRESERVED_BY_EDITORIAL_METADATA_UNAVAILABLE')) {
     return 'Preservado pelas regras editoriais de alta relevância (não descartado apenas pela idade).';
   }
+  if (upper.includes('BRIEFING_SCHEDULER_PAUSED')) {
+    return 'Agendador pausado emergencialmente pelo administrador.';
+  }
+  if (upper.includes('BRIEFING_AUTOMATION_DISABLED')) {
+    return 'Automação real bloqueada no servidor (BRIEFING_AUTOMATION_ENABLED != true).';
+  }
+  if (upper.includes('SERVER_FLAG_IMMUTABLE_FROM_UI')) {
+    return 'Flags de servidor só podem ser alteradas nas variáveis de ambiente da plataforma.';
+  }
   if (upper.includes('OUTBOX_STORE_UNAVAILABLE')) {
     return 'Conexão com a fila da Notification Outbox indisponível no servidor.';
   }
@@ -1266,6 +1321,9 @@ export function formatBriefingBlockedReason(reasonCode: string): string {
   if (code === 'WEEKEND_DISABLED') return 'Fim de semana desativado';
   if (code === 'ALL_CHANNELS_DISABLED') return 'Canais in-app e e-mail desligados';
   if (code === 'NOTIFICATIONS_PAUSED') return 'Notificações pausadas temporariamente';
+  if (code === 'EMAIL_FLAG_DISABLED') return 'Disparo de e-mail desligado no servidor (BRIEFING_EMAIL_DISPATCH_ENABLED)';
+  if (code === 'BRIEFING_SCHEDULER_PAUSED') return 'Agendador pausado emergencialmente';
+  if (code === 'BRIEFING_AUTOMATION_DISABLED') return 'Automação em modo simulação no servidor';
   if (code.startsWith('SUBSCRIPTION_')) {
     return `Assinatura/trial (${code.replace('SUBSCRIPTION_', '').toLowerCase()})`;
   }
@@ -1279,6 +1337,9 @@ export interface BriefingDryRunResultDto {
   type: 'AUTO' | 'MORNING' | 'EVENING';
   dryRun: boolean;
   sendEmail: boolean;
+  emailBlockedByFlag?: boolean;
+  automationEnabled?: boolean;
+  emailDispatchEnabled?: boolean;
   respectScheduleWindow?: boolean;
   localDate?: string;
   runId?: string;
@@ -1295,11 +1356,15 @@ export interface BriefingDryRunResultDto {
   skippedDuplicates?: number;
   skippedNoEvents?: number;
   skippedDisabled?: number;
+  missedRecovered?: number;
   failed?: number;
   failedErrors?: string[];
   persisted?: boolean;
   emailsDispatched?: number;
   stoppedByTimeBudget?: boolean;
+  hasMore?: boolean;
+  nextCursor?: string | null;
+  remainingCount?: number;
   durationMs?: number;
   result?: {
     briefingId?: string;
@@ -1311,6 +1376,7 @@ export interface BriefingDryRunResultDto {
     emailSent?: boolean;
     emailSkippedReason?: string;
     accessBlockedReason?: string;
+    isMissedRecovery?: boolean;
   };
   results?: Array<{
     userId: string;
@@ -1319,8 +1385,40 @@ export interface BriefingDryRunResultDto {
     status: string;
     eventsCount: number;
     emailStatus?: string;
+    emailSkippedReason?: string;
+    isMissedRecovery?: boolean;
     reason?: string;
   }>;
+}
+
+export interface BriefingSchedulerStateDto {
+  paused: boolean;
+  pauseReason: string | null;
+  pausedAt: string | null;
+  pausedBy: string | null;
+  hasPendingCursor: boolean;
+  cursorMask: string | null;
+  cursorEditionType: string | null;
+  cursorLocalDate: string | null;
+  cursorUpdatedAt: string | null;
+  lastAutoRunId: string | null;
+  lastAutoRunAt: string | null;
+  lastAutoStatus: string | null;
+  consecutiveFailures: number;
+  stateAvailable: boolean;
+}
+
+export interface BriefingOpsActionResultDto {
+  success: boolean;
+  action: 'pause' | 'resume' | 'reset_cursor' | 'retry_failed_briefings';
+  confirmed?: boolean;
+  dryRun?: boolean;
+  matchedCount?: number;
+  processed?: number;
+  recovered?: number;
+  failed?: number;
+  skipped?: number;
+  schedulerState?: BriefingSchedulerStateDto;
 }
 
 export interface BriefingOpsSnapshotDto {
@@ -1332,15 +1430,26 @@ export interface BriefingOpsSnapshotDto {
     cronSecretConfigured: boolean;
     cronBriefingsEnabledInVercel: boolean;
     externalSchedulerConfigured?: boolean;
+    automationEnabled?: boolean;
+    emailDispatchEnabled?: boolean;
+    githubSchedulerEnabled?: boolean;
+    schedulerStatus?: 'PAUSED' | 'FAILING' | 'SIMULATION_ONLY' | 'READY';
+    configWarnings?: string[];
     outboxWorkerReady?: boolean;
     activeLocks: string[];
   };
+  schedulerState?: BriefingSchedulerStateDto;
   briefingsSummary: {
     total: number;
     byStatus: Record<'PENDING' | 'GENERATING' | 'READY' | 'SENT' | 'FAILED' | 'CANCELED', number>;
     byType: Record<'MORNING' | 'EVENING', number>;
     last24hTotal: number;
     last24hFailed: number;
+    interruptedRuns24h?: number;
+    skippedDisabled24h?: number;
+    missedRecovered24h?: number;
+    oldestOverdueAgeHours?: number;
+    retryableDeliveriesCount?: number;
     averageDurationMs?: number;
     lastRunAt?: string | null;
     recentFailedBriefings?: Array<{
@@ -1410,12 +1519,17 @@ export interface BriefingOpsSnapshotDto {
     skippedDuplicates: number;
     skippedNoEvents: number;
     skippedDisabled?: number;
+    missedRecovered?: number;
     failed: number;
     locked: boolean;
     sendEmail: boolean;
     respectScheduleWindow: boolean;
     dryRun?: boolean;
     stoppedByTimeBudget?: boolean;
+    hasMore?: boolean;
+    nextCursor?: string | null;
+    triggerSource?: string;
+    pauseBlocked?: boolean;
     error?: string;
   }>;
 }
