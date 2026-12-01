@@ -682,11 +682,14 @@ export const newsIngestionService = {
           summary: cleanSnippet.length > 220 ? cleanSnippet.slice(0, 220) + '...' : cleanSnippet || art.title,
           whatHappened,
           whyItMatters,
+          whatChanged: null,
+          editorialState: 'DEVELOPING',
+          sourcesConfirmedCount: 1,
           category,
           publishedAt: art.publishedAt,
           updatedAt: new Date().toISOString(),
           imageUrl,
-          relevanceScore: Math.min(98, 88 + (idx % 10)),
+          relevanceScore: cleanSnippet.length >= 60 ? 74 : 66,
           relativeTime,
           sourceCountText: '1 fonte verificada',
           isSaved,
@@ -702,13 +705,6 @@ export const newsIngestionService = {
               time: new Date(art.publishedAt || Date.now()).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
               title: 'Publicação da notícia',
               description: `Reportado inicialmente por ${art.sourceName} (${art.domain}).`
-            },
-            {
-              id: `time-${idx}-2`,
-              date: 'Hoje',
-              time: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
-              title: 'Consolidação pelo FatosBR',
-              description: 'Verificação contextual e ingestão no feed em tempo real.'
             }
           ]
         };

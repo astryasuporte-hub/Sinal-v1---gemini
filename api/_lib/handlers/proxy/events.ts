@@ -1,25 +1,22 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * 
- * Vercel Serverless Function: Events & Ingestion Proxy Handler V1.1
- * 
- * Correções Críticas Implementadas:
- * 1. GET /api/proxy/ingest: Suporte a GET exclusivo para o Cron oficial da Vercel.
- * 2. POST /api/proxy/ingest: Suporte a POST para execuções administrativas manuais.
- * 3. Autenticação Criptográfica Estrita: Validação com safeCompare de Authorization: Bearer <CRON_SECRET>.
- * 4. Bloqueio absoluto de spoofing de cabeçalhos arbitrários (x-vercel-cron sem token é rejeitado com 401).
- * 5. Consultas SQL estritas ao esquema real do Supabase:
- *    - public.events (slug, why_it_matters, key_points, primary_article_id)
- *    - public.articles (description, canonical_url, image_url)
- *    - public.news_sources (slug, domain, logo_url)
- *    - public.event_topics e public.topics (category)
- * 6. Resiliência: Retorno 200 com array vazio e zero falhas HTTP 500 quando a base estiver vazia.
+ *
+ * Vercel Serverless Function: Events & Ingestion Proxy Handler V2.6
+ *
+ * Evoluções V2.6 preservando 100% dos contratos legados:
+ * - Filtro de tema por `slug` e `name` em `public.topics` (com normalização sem acentos)
+ * - Suporte seguro a `sort=recent|relevance|personalized`
+ * - Autenticação estrita de usuário via JWT (`Authorization: Bearer <token>`) — nunca confia em `userId` de query
+ * - Personalização real via `user_entity_follows`, `user_topic_follows`, `user_source_follows`, `user_saved_events`
+ *   com `Cache-Control: private, no-store` e `Vary: Authorization` quando personalizado
+ * - Exposição segura de campos V2.6 (`editorialState`, `whatHappened`, `whatChanged`, `relevanceBreakdown`, `timeline`)
+ *   com fallback transparente caso o banco legado ainda não possua as colunas aditivas V2.6.
  */
 
 import { executeSql, isPostgresConfigured } from '../../postgres.js';
 import { getServerSupabase } from '../../db.js';
-import { sendJson, setCorsHeaders, readJsonBody, getServerKeys } from '../../common.js';
+import { sendJson, setCorsHeaders, readJsonBody } from '../../common.js';
 import { enforceRateLimit } from '../../rateLimiter.js';
 import { safeCompare } from '../../crypto.js';
 import { runServerSideIngestion } from '../../ingestionEngine.js';
@@ -30,6 +27,25 @@ import {
   createTraceContext,
   withSpan,
 } from '../../telemetry.js';
+import { normalizePtText } from '../../intelligence/deduplication.js';
+import {
+  rankFeedEvents,
+  UserPersonalizationProfile,
+} from '../../intelligence/relevanceAndPersonalization.js';
+
+export interface EventsHandlerTestDeps {
+  isPostgresConfigured?: typeof isPostgresConfigured;
+  executeSql?: typeof executeSql;
+  getServerSupabase?: typeof getServerSupabase;
+  enforceRateLimit?: typeof enforceRateLimit;
+  resolveUserIdFromToken?: (token: string) => Promise<string | null>;
+}
+
+let testEventsDeps: EventsHandlerTestDeps | null = null;
+
+export function setEventsHandlerTestDeps(deps: EventsHandlerTestDeps | null): void {
+  testEventsDeps = deps;
+}
 
 export function encodeEventCursor(publishedAt: string | Date, id: string): string {
   const iso = publishedAt instanceof Date ? publishedAt.toISOString() : String(publishedAt || '');
@@ -48,6 +64,21 @@ export function decodeEventCursor(raw: string | null): { publishedAt: string; id
   } catch {
     return null;
   }
+}
+
+function formatRelativeTimePt(isoOrDate: string | Date | null | undefined): string {
+  if (!isoOrDate) return 'Recente';
+  const ms = new Date(isoOrDate).getTime();
+  if (!Number.isFinite(ms)) return 'Recente';
+  const diffMin = Math.max(0, Math.floor((Date.now() - ms) / 60000));
+  if (diffMin < 5) return 'Agora';
+  if (diffMin < 60) return `Há ${diffMin} min`;
+  const diffHrs = Math.floor(diffMin / 60);
+  if (diffHrs < 24) return `Há ${diffHrs}h`;
+  const diffDays = Math.floor(diffHrs / 24);
+  if (diffDays === 1) return 'Ontem';
+  if (diffDays <= 7) return `Há ${diffDays} dias`;
+  return new Date(ms).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
 }
 
 const ENTITY_SELECT_COLUMNS =
@@ -108,6 +139,144 @@ function mapSourceRecord(row: any) {
   };
 }
 
+async function resolveAuthenticatedUserId(req: any, getSb: typeof getServerSupabase): Promise<string | null> {
+  const authHeader = String(req?.headers?.authorization || '').trim();
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+
+  if (testEventsDeps?.resolveUserIdFromToken) {
+    try {
+      return await testEventsDeps.resolveUserIdFromToken(token);
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    const sb = getSb();
+    const { data, error } = await sb.auth.getUser(token);
+    if (!error && data?.user?.id) return String(data.user.id);
+  } catch {}
+  return null;
+}
+
+async function loadUserPersonalizationProfile(
+  userId: string,
+  sqlExec: typeof executeSql
+): Promise<UserPersonalizationProfile> {
+  const profile: UserPersonalizationProfile = {
+    userId,
+    followedEntityIds: new Set<string>(),
+    followedTopicSlugs: new Set<string>(),
+    followedTopicNames: new Set<string>(),
+    followedSourceIds: new Set<string>(),
+    followedSourceDomains: new Set<string>(),
+    savedTopicSlugs: new Set<string>(),
+    viewedEventIds: new Set<string>(),
+    hiddenEventIds: new Set<string>(),
+  };
+
+  const safeQuery = async (sql: string, params: any[]) => {
+    try {
+      return await sqlExec(sql, params);
+    } catch {
+      return { rows: [] as any[] };
+    }
+  };
+
+  const [entRes, topRes, srcRes, savedRes, prefsRes] = await Promise.all([
+    safeQuery(`SELECT entity_id::text AS id FROM public.user_entity_follows WHERE user_id::text = $1`, [userId]),
+    safeQuery(
+      `SELECT t.slug, t.name
+         FROM public.user_topic_follows utf
+         JOIN public.topics t ON t.id = utf.topic_id
+        WHERE utf.user_id::text = $1`,
+      [userId]
+    ),
+    safeQuery(
+      `SELECT ns.id::text AS id, ns.domain
+         FROM public.user_source_follows usf
+         JOIN public.news_sources ns ON ns.id = usf.source_id
+        WHERE usf.user_id::text = $1`,
+      [userId]
+    ),
+    safeQuery(
+      `SELECT DISTINCT t.slug
+         FROM public.user_saved_events usev
+         JOIN public.event_topics et ON et.event_id = usev.event_id
+         JOIN public.topics t ON t.id = et.topic_id
+        WHERE usev.user_id::text = $1`,
+      [userId]
+    ),
+    safeQuery(
+      `SELECT selected_themes FROM public.user_preferences WHERE id::text = $1 LIMIT 1`,
+      [userId]
+    ),
+  ]);
+
+  for (const r of entRes.rows || []) {
+    if (r.id) profile.followedEntityIds.add(String(r.id));
+  }
+  for (const r of topRes.rows || []) {
+    if (r.slug) profile.followedTopicSlugs.add(normalizePtText(r.slug));
+    if (r.name) profile.followedTopicNames.add(normalizePtText(r.name));
+  }
+  for (const r of srcRes.rows || []) {
+    if (r.id) profile.followedSourceIds.add(String(r.id));
+    if (r.domain) profile.followedSourceDomains.add(String(r.domain).toLowerCase());
+  }
+  for (const r of savedRes.rows || []) {
+    if (r.slug) profile.savedTopicSlugs.add(normalizePtText(r.slug));
+  }
+  const selThemes = prefsRes.rows?.[0]?.selected_themes;
+  if (Array.isArray(selThemes)) {
+    for (const th of selThemes) {
+      if (typeof th === 'string' && th.trim()) {
+        profile.followedTopicNames.add(normalizePtText(th));
+        profile.followedTopicSlugs.add(normalizePtText(th).replace(/\s+/g, '-'));
+      }
+    }
+  }
+
+  return profile;
+}
+
+function buildTimeline(row: any, sources: any[]): Array<{ timestamp: string; label: string; sourceName?: string; state?: string }> {
+  const items: Array<{ timestamp: string; label: string; sourceName?: string; state?: string }> = [];
+  let history: any[] = [];
+  if (Array.isArray(row?.update_history)) history = row.update_history;
+  else if (typeof row?.update_history === 'string') {
+    try {
+      const p = JSON.parse(row.update_history);
+      if (Array.isArray(p)) history = p;
+    } catch {}
+  }
+
+  for (const h of history.slice(0, 6)) {
+    if (h?.whatChanged && h?.at) {
+      items.push({
+        timestamp: String(h.at),
+        label: String(h.whatChanged),
+        state: h.editorialState ? String(h.editorialState) : undefined,
+      });
+    }
+  }
+
+  for (const s of sources.slice(0, 4)) {
+    if (s?.publishedAt && s?.headline) {
+      items.push({
+        timestamp: String(s.publishedAt),
+        label: String(s.headline),
+        sourceName: String(s.sourceName || s.domain || ''),
+      });
+    }
+  }
+
+  items.sort((a, b) => Date.parse(b.timestamp || '0') - Date.parse(a.timestamp || '0'));
+  return items.slice(0, 8);
+}
+
 export default async function handler(req: any, res: any) {
   const traceCtx = createTraceContext(req);
   setCorsHeaders(res);
@@ -117,6 +286,11 @@ export default async function handler(req: any, res: any) {
     res.end();
     return;
   }
+
+  const pgConfigured = testEventsDeps?.isPostgresConfigured || isPostgresConfigured;
+  const sqlExec = testEventsDeps?.executeSql || executeSql;
+  const getSb = testEventsDeps?.getServerSupabase || getServerSupabase;
+  const rateLimiter = testEventsDeps?.enforceRateLimit || enforceRateLimit;
 
   const urlObj = new URL(req.url, 'http://localhost');
   const pathname = urlObj.pathname;
@@ -132,7 +306,6 @@ export default async function handler(req: any, res: any) {
       });
     }
 
-    // 1. Extração segura de credenciais do cabeçalho Authorization
     const authHeader = String(req.headers['authorization'] || '').trim();
     const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
@@ -142,19 +315,16 @@ export default async function handler(req: any, res: any) {
     let isAuthorized = false;
     let authType = 'unauthorized';
 
-    // 1.1 Verificação de token CRON_SECRET (padrão oficial Vercel Cron)
     if (bearerToken && cronSecret && safeCompare(bearerToken, cronSecret)) {
       isAuthorized = true;
       authType = 'cron_secret';
     }
 
-    // 1.2 Verificação de token ADMIN_SECRET do servidor
     if (!isAuthorized && bearerToken && adminSecret && safeCompare(bearerToken, adminSecret)) {
       isAuthorized = true;
       authType = 'admin_secret';
     }
 
-    // 1.3 Se for POST administrativo manual, valida sessão real Supabase via RBAC
     if (!isAuthorized && req.method === 'POST') {
       try {
         const isAdminSession = await verifyAdminRequest(req);
@@ -165,10 +335,8 @@ export default async function handler(req: any, res: any) {
       } catch {}
     }
 
-    // Bloqueio rigoroso: falha fechada se não autenticado (com rate limiting preventivo contra brute-force)
-    // A presença isolada do cabeçalho 'x-vercel-cron' SEM token válido é expressamente rejeitada!
     if (!isAuthorized) {
-      const rateLimitAllowed = await enforceRateLimit(req, res, 'general');
+      const rateLimitAllowed = await rateLimiter(req, res, 'general');
       if (!rateLimitAllowed) return;
 
       return sendJson(res, 401, {
@@ -178,19 +346,21 @@ export default async function handler(req: any, res: any) {
       });
     }
 
-    // 2. Execução da Ingestão Canônica Server-Side
     try {
       let keywords = ['brasil', 'economia', 'tecnologia'];
+      let enableAiEnrichment: boolean | undefined;
 
       if (req.method === 'POST') {
         const body = await readJsonBody(req).catch(() => ({}));
         if (Array.isArray(body?.keywords) && body.keywords.length > 0) {
           keywords = body.keywords.map(String).slice(0, 5);
         }
+        if (typeof body?.enableAiEnrichment === 'boolean') {
+          enableAiEnrichment = body.enableAiEnrichment;
+        }
       }
 
-      console.log(`[Ingest Handler] Iniciando ciclo de ingestão (${authType}, método ${req.method})...`);
-      const result = await runServerSideIngestion({ keywords });
+      const result = await runServerSideIngestion({ keywords, enableAiEnrichment });
 
       return sendJson(res, 200, {
         success: result.success,
@@ -201,7 +371,11 @@ export default async function handler(req: any, res: any) {
           articlesPersisted: result.articlesPersisted,
           eventsCreated: result.eventsCreated,
           eventsUpdated: result.eventsUpdated,
+          eventsUnchanged: result.eventsUnchanged ?? 0,
+          duplicatesRemoved: result.duplicatesRemoved ?? 0,
+          ambiguousQueued: result.ambiguousQueued ?? 0,
           sourcesUpserted: result.sourcesUpserted,
+          sqlQueriesCount: result.sqlQueriesCount ?? 0,
           durationMs: result.durationMs,
           providers: result.providers,
           error: result.error
@@ -222,7 +396,7 @@ export default async function handler(req: any, res: any) {
   // ROTA 2: CATÁLOGO PÚBLICO DE ENTIDADES & FONTES COM IMAGENS DO SUPABASE
   // ===========================================================================
   if (req.method === 'GET' && pathname.includes('/catalog')) {
-    const rateLimitAllowed = await enforceRateLimit(req, res, 'general');
+    const rateLimitAllowed = await rateLimiter(req, res, 'general');
     if (!rateLimitAllowed) return;
 
     try {
@@ -231,16 +405,16 @@ export default async function handler(req: any, res: any) {
       let entitiesOk = false;
       let sourcesOk = false;
 
-      if (isPostgresConfigured()) {
+      if (pgConfigured()) {
         const [entSettled, srcSettled] = await withSpan(traceCtx, 'db_catalog', () =>
           Promise.allSettled([
-            executeSql(
+            sqlExec(
               `SELECT ${ENTITY_SELECT_COLUMNS}
                FROM public.entities
                WHERE COALESCE(is_active, TRUE) = TRUE
                ORDER BY name ASC`
             ),
-            executeSql(
+            sqlExec(
               `SELECT ${NEWS_SOURCE_SELECT_COLUMNS}
                FROM public.news_sources
                WHERE COALESCE(is_active, TRUE) = TRUE
@@ -252,21 +426,16 @@ export default async function handler(req: any, res: any) {
         if (entSettled.status === 'fulfilled') {
           entitiesOk = true;
           entities = (entSettled.value.rows || []).map(mapEntityRecord);
-        } else {
-          console.error('[Catalog API][PG entities] Falha na consulta:', entSettled.reason?.message || entSettled.reason);
         }
-
         if (srcSettled.status === 'fulfilled') {
           sourcesOk = true;
           sources = (srcSettled.value.rows || []).map(mapSourceRecord);
-        } else {
-          console.error('[Catalog API][PG news_sources] Falha na consulta:', srcSettled.reason?.message || srcSettled.reason);
         }
       }
 
       if (!entitiesOk || !sourcesOk) {
         try {
-          const client = getServerSupabase();
+          const client = getSb();
           const [entRes, srcRes] = await withSpan(traceCtx, 'sb_catalog', () =>
             Promise.all([
               !entitiesOk
@@ -286,26 +455,15 @@ export default async function handler(req: any, res: any) {
             ])
           );
 
-          if (entRes) {
-            if (entRes.error) {
-              console.error('[Catalog API][Supabase entities] Erro na consulta:', entRes.error.code || '', entRes.error.message || entRes.error);
-            } else if (Array.isArray(entRes.data)) {
-              entitiesOk = true;
-              entities = entRes.data.map(mapEntityRecord);
-            }
+          if (entRes && !entRes.error && Array.isArray(entRes.data)) {
+            entitiesOk = true;
+            entities = entRes.data.map(mapEntityRecord);
           }
-
-          if (srcRes) {
-            if (srcRes.error) {
-              console.error('[Catalog API][Supabase news_sources] Erro na consulta:', srcRes.error.code || '', srcRes.error.message || srcRes.error);
-            } else if (Array.isArray(srcRes.data)) {
-              sourcesOk = true;
-              sources = srcRes.data.map(mapSourceRecord);
-            }
+          if (srcRes && !srcRes.error && Array.isArray(srcRes.data)) {
+            sourcesOk = true;
+            sources = srcRes.data.map(mapSourceRecord);
           }
-        } catch (sbErr: any) {
-          console.error('[Catalog API][Supabase Fallback] Erro ao inicializar cliente:', sbErr?.message || sbErr);
-        }
+        } catch {}
       }
 
       attachTelemetryHeaders(res, traceCtx);
@@ -322,9 +480,7 @@ export default async function handler(req: any, res: any) {
             entities: [],
             sources: []
           },
-          {
-            'Cache-Control': 'no-store'
-          }
+          { 'Cache-Control': 'no-store' }
         );
       }
 
@@ -342,9 +498,7 @@ export default async function handler(req: any, res: any) {
             entities,
             sources
           },
-          {
-            'Cache-Control': 'no-store'
-          }
+          { 'Cache-Control': 'no-store' }
         );
       }
 
@@ -366,19 +520,10 @@ export default async function handler(req: any, res: any) {
       return sendJson(
         res,
         200,
-        {
-          success: true,
-          partial: false,
-          entities,
-          sources
-        },
-        {
-          ETag: catalogEtag,
-          Vary: 'Accept-Encoding',
-        }
+        { success: true, partial: false, entities, sources },
+        { ETag: catalogEtag, Vary: 'Accept-Encoding' }
       );
-    } catch (err: any) {
-      console.error('[Catalog API Critical Error]', err?.message || err);
+    } catch {
       attachTelemetryHeaders(res, traceCtx);
       return sendJson(
         res,
@@ -391,9 +536,7 @@ export default async function handler(req: any, res: any) {
           entities: [],
           sources: []
         },
-        {
-          'Cache-Control': 'no-store'
-        }
+        { 'Cache-Control': 'no-store' }
       );
     }
   }
@@ -402,21 +545,33 @@ export default async function handler(req: any, res: any) {
   // ROTA 3: CONSULTA CANÔNICA DE ACONTECIMENTOS (GET /api/proxy/events ou /feed)
   // ===========================================================================
   if (req.method === 'GET' && (pathname.includes('/events') || pathname.includes('/feed'))) {
-    const rateLimitAllowed = await enforceRateLimit(req, res, 'general');
+    const rateLimitAllowed = await rateLimiter(req, res, 'general');
     if (!rateLimitAllowed) return;
 
     try {
-      const limit = Math.min(50, Math.max(1, parseInt(urlObj.searchParams.get('limit') || '30', 10)));
+      const limit = Math.min(50, Math.max(1, parseInt(urlObj.searchParams.get('limit') || '30', 10) || 30));
       const decodedCursor = decodeEventCursor(urlObj.searchParams.get('cursor'));
       const offset = decodedCursor ? 0 : Math.max(0, parseInt(urlObj.searchParams.get('offset') || '0', 10) || 0);
-      const queryLimit = limit + 1;
       const categoryParam = urlObj.searchParams.get('category');
       const categoryFilter = categoryParam && categoryParam !== 'Todos' ? categoryParam.toLowerCase().trim() : null;
+      const categorySlugGuess = categoryFilter ? normalizePtText(categoryFilter).replace(/\s+/g, '-') : null;
 
-      // 1. Consulta ao PostgreSQL Nativo com CTE-first + Paginação Keyset/Cursor e Filtro SQL
-      if (isPostgresConfigured()) {
+      const requestedSort = String(urlObj.searchParams.get('sort') || '').toLowerCase().trim();
+      const authenticatedUserId = await resolveAuthenticatedUserId(req, getSb);
+      const wantsPersonalized =
+        Boolean(authenticatedUserId) && (requestedSort === 'personalized' || (!requestedSort && !decodedCursor));
+      const sortMode: 'personalized' | 'relevance' | 'recent' =
+        wantsPersonalized
+          ? 'personalized'
+          : requestedSort === 'relevance'
+            ? 'relevance'
+            : 'recent';
+
+      const fetchWindowLimit = sortMode === 'recent' ? limit + 1 : Math.min(80, Math.max(limit * 2, 40));
+
+      if (pgConfigured()) {
         try {
-          const sql = `
+          const buildSql = (mode: 'v26' | 'legacy' | 'minimal') => `
             WITH paged_events AS (
               SELECT
                 e.id,
@@ -424,56 +579,87 @@ export default async function handler(req: any, res: any) {
                 e.slug,
                 e.summary,
                 e.why_it_matters,
+                ${mode === 'minimal' ? `'CONFIRMED'::text AS status,` : 'e.status,'}
                 e.relevance_score,
                 e.article_count,
                 e.published_at,
-                e.updated_at
+                e.updated_at,
+                ${mode === 'minimal' ? 'e.updated_at AS last_updated_at' : 'e.last_updated_at'}
+                ${mode === 'v26'
+                  ? `, e.editorial_state, e.what_happened, e.what_changed, e.confidence_score,
+                       e.source_diversity_count, e.relevance_breakdown, e.update_history, e.enrichment_provider`
+                  : ''}
               FROM public.events e
               WHERE
                 ($3::text IS NULL OR EXISTS (
                   SELECT 1
                   FROM public.event_topics et_f
                   JOIN public.topics t_f ON t_f.id = et_f.topic_id
-                  WHERE et_f.event_id = e.id AND LOWER(t_f.name) LIKE ('%' || $3::text || '%')
+                  WHERE et_f.event_id = e.id
+                    AND (
+                      LOWER(t_f.name) LIKE ('%' || $3::text || '%')
+                      ${mode === 'minimal'
+                        ? `OR ($4::text IS NOT NULL AND LOWER(t_f.name) = $4::text)`
+                        : `OR LOWER(t_f.slug) = $4::text OR LOWER(t_f.slug) LIKE ('%' || $4::text || '%')`}
+                    )
                 ))
-                AND ($4::timestamptz IS NULL OR (
-                  e.published_at < $4::timestamptz
-                  OR (e.published_at = $4::timestamptz AND e.id::text < $5::text)
+                AND ($5::timestamptz IS NULL OR (
+                  e.published_at < $5::timestamptz
+                  OR (e.published_at = $5::timestamptz AND e.id::text < $6::text)
                 ))
               ORDER BY e.published_at DESC, e.id DESC
               LIMIT $1 OFFSET $2
             )
-            SELECT 
+            SELECT
               e.id,
               e.title,
               e.slug,
               e.summary,
               e.why_it_matters,
+              e.status,
               e.relevance_score,
               e.article_count,
               e.published_at,
               e.updated_at,
+              e.last_updated_at,
+              ${mode === 'v26'
+                ? `e.editorial_state, e.what_happened, e.what_changed, e.confidence_score,
+                   e.source_diversity_count, e.relevance_breakdown, e.update_history, e.enrichment_provider,`
+                : `e.status AS editorial_state, e.summary AS what_happened, NULL::text AS what_changed,
+                   NULL::numeric AS confidence_score, NULL::int AS source_diversity_count,
+                   '{}'::jsonb AS relevance_breakdown, '[]'::jsonb AS update_history, NULL::text AS enrichment_provider,`}
               COALESCE(
                 (
-                  SELECT a.image_url 
-                  FROM public.event_articles ea_img 
-                  JOIN public.articles a ON a.id = ea_img.article_id 
+                  SELECT a.image_url
+                  FROM public.event_articles ea_img
+                  JOIN public.articles a ON a.id = ea_img.article_id
                   WHERE ea_img.event_id = e.id AND a.image_url IS NOT NULL AND a.image_url != ''
                   ORDER BY ea_img.is_primary DESC
                   LIMIT 1
-                ), 
+                ),
                 NULL
               ) as image_url,
               COALESCE(
                 (
-                  SELECT t.name 
-                  FROM public.event_topics et 
-                  JOIN public.topics t ON t.id = et.topic_id 
-                  WHERE et.event_id = e.id 
+                  SELECT t.name
+                  FROM public.event_topics et
+                  JOIN public.topics t ON t.id = et.topic_id
+                  WHERE et.event_id = e.id
                   LIMIT 1
-                ), 
+                ),
                 'Brasil'
               ) as category,
+              ${mode === 'minimal'
+                ? `'[]'::json as topic_slugs,`
+                : `COALESCE(
+                (
+                  SELECT json_agg(t.slug)
+                  FROM public.event_topics et2
+                  JOIN public.topics t ON t.id = et2.topic_id
+                  WHERE et2.event_id = e.id
+                ),
+                '[]'::json
+              ) as topic_slugs,`}
               COALESCE(
                 json_agg(
                   json_build_object(
@@ -494,11 +680,11 @@ export default async function handler(req: any, res: any) {
               ) as sources,
               COALESCE(
                 (
-                  SELECT a.description 
-                  FROM public.event_articles ea_desc 
-                  JOIN public.articles a ON a.id = ea_desc.article_id 
-                  WHERE ea_desc.event_id = e.id 
-                  ORDER BY ea_desc.is_primary DESC 
+                  SELECT a.description
+                  FROM public.event_articles ea_desc
+                  JOIN public.articles a ON a.id = ea_desc.article_id
+                  WHERE ea_desc.event_id = e.id
+                  ORDER BY ea_desc.is_primary DESC
                   LIMIT 1
                 ),
                 e.summary
@@ -507,38 +693,55 @@ export default async function handler(req: any, res: any) {
             LEFT JOIN public.event_articles ea ON e.id = ea.event_id
             LEFT JOIN public.articles a ON ea.article_id = a.id
             LEFT JOIN public.news_sources ns ON a.source_id = ns.id
-            GROUP BY e.id, e.title, e.slug, e.summary, e.why_it_matters, e.relevance_score, e.article_count, e.published_at, e.updated_at
+            GROUP BY e.id, e.title, e.slug, e.summary, e.why_it_matters, e.status,
+                     e.relevance_score, e.article_count, e.published_at, e.updated_at, e.last_updated_at
+                     ${mode === 'v26'
+                       ? `, e.editorial_state, e.what_happened, e.what_changed, e.confidence_score,
+                            e.source_diversity_count, e.relevance_breakdown, e.update_history, e.enrichment_provider`
+                       : ''}
             ORDER BY e.published_at DESC, e.id DESC
           `;
 
-          const dbRes = await withSpan(traceCtx, 'db_events', () =>
-            executeSql(sql, [
-              queryLimit,
-              offset,
-              categoryFilter,
-              decodedCursor ? decodedCursor.publishedAt : null,
-              decodedCursor ? decodedCursor.id : null,
-            ])
-          );
-          const rawRows = dbRes.rows || [];
-          const hasMore = rawRows.length > limit;
-          const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
-          const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
-          const nextCursor = hasMore && lastRow ? encodeEventCursor(lastRow.published_at, String(lastRow.id)) : null;
+          const queryParams = [
+            fetchWindowLimit,
+            sortMode === 'recent' ? offset : 0,
+            categoryFilter,
+            categorySlugGuess,
+            sortMode === 'recent' && decodedCursor ? decodedCursor.publishedAt : null,
+            sortMode === 'recent' && decodedCursor ? decodedCursor.id : null,
+          ];
 
-          // Carregar event_entities separadamente usando apenas colunas reais de public.entities
-          const entitiesByEventId = new Map<string, any[]>();
+          const isMissingColumnErr = (err: any) =>
+            err?.code === '42703' || /column .* does not exist/i.test(String(err?.message || ''));
+
+          let dbRes: any;
           try {
-            const eventIds = pageRows.map((r: any) => String(r.id));
-            if (eventIds.length > 0) {
+            dbRes = await withSpan(traceCtx, 'db_events', () => sqlExec(buildSql('v26'), queryParams));
+          } catch (v26ColErr: any) {
+            if (!isMissingColumnErr(v26ColErr)) throw v26ColErr;
+            try {
+              dbRes = await withSpan(traceCtx, 'db_events_legacy', () => sqlExec(buildSql('legacy'), queryParams));
+            } catch (legacyColErr: any) {
+              if (!isMissingColumnErr(legacyColErr)) throw legacyColErr;
+              dbRes = await withSpan(traceCtx, 'db_events_minimal', () => sqlExec(buildSql('minimal'), queryParams));
+            }
+          }
+
+          const rawRows = dbRes.rows || [];
+
+          // Carregar event_entities separadamente
+          const entitiesByEventId = new Map<string, any[]>();
+          const rowIds = rawRows.map((r: any) => String(r.id));
+          if (rowIds.length > 0) {
+            try {
               const eeRes = await withSpan(traceCtx, 'db_event_entities', () =>
-                executeSql(
+                sqlExec(
                   `SELECT ee.event_id, ${EVENT_ENTITY_SELECT_COLUMNS}
                    FROM public.event_entities ee
                    JOIN public.entities ent ON ent.id::text = ee.entity_id::text
                    WHERE ee.event_id::text = ANY($1::text[])
                      AND COALESCE(ent.is_active, TRUE) = TRUE`,
-                  [eventIds]
+                  [rowIds]
                 )
               );
               for (const row of eeRes.rows || []) {
@@ -547,32 +750,55 @@ export default async function handler(req: any, res: any) {
                 list.push(mapEntityRecord(row));
                 entitiesByEventId.set(evKey, list);
               }
-            }
-          } catch (eeErr: any) {
-            console.warn('[Events API] Falha ao carregar event_entities:', eeErr?.message || eeErr);
+            } catch {}
           }
 
-          const mapped = pageRows.map((row: any) => {
-            const sources = Array.isArray(row.sources) ? row.sources : [];
-            const mainArticle = sources[0] || {};
+          const mappedAll = rawRows.map((row: any) => {
+            const rawSources = Array.isArray(row.sources) ? row.sources : [];
+            // Deduplica visualmente fontes repetidas pela mesma URL canônica/manchete
+            const seenSrcKey = new Set<string>();
+            const dedupedSources = rawSources.filter((s: any) => {
+              const k = String(s.canonicalUrl || s.url || `${s.domain}:${s.headline}`);
+              if (seenSrcKey.has(k)) return false;
+              seenSrcKey.add(k);
+              return true;
+            });
+
+            const mainArticle = dedupedSources[0] || {};
             const itemCategory = row.category || 'Brasil';
+            const topicSlugs = Array.isArray(row.topic_slugs) ? row.topic_slugs.filter(Boolean) : [];
+            const divCount = Number(
+              row.source_diversity_count ||
+                new Set(dedupedSources.map((s: any) => String(s.domain || '').toLowerCase()).filter(Boolean)).size ||
+                1
+            );
 
             return {
               id: row.id,
               title: row.title,
               slug: row.slug || `evento-${row.id}`,
               summary: row.summary,
-              whatHappened: row.summary || (row.primary_description ? row.primary_description : row.title),
-              whyItMatters: row.why_it_matters || 'Fato apurado com múltiplas coberturas verificadas pelo motor FatosBR.',
+              whatHappened: row.what_happened || row.summary || row.primary_description || row.title,
+              whyItMatters: row.why_it_matters || 'Fato apurado pelo motor editorial FatosBR.',
+              whatChanged: row.what_changed || null,
+              status: row.status || 'DEVELOPING',
+              editorialState: row.editorial_state || row.status || 'DEVELOPING',
+              confidenceScore: row.confidence_score !== null && row.confidence_score !== undefined ? Number(row.confidence_score) : undefined,
+              sourcesConfirmedCount: divCount,
+              relevanceBreakdown: row.relevance_breakdown || undefined,
+              enrichmentProvider: row.enrichment_provider || undefined,
               category: itemCategory,
-              relevanceScore: row.relevance_score || 90,
+              topicSlugs,
+              relevanceScore: Number(row.relevance_score || 80),
               imageUrl: row.image_url || mainArticle.imageUrl || null,
               publishedAt: row.published_at,
-              updatedAt: row.updated_at,
-              relativeTime: 'Recente',
-              sourceCountText: `${sources.length || row.article_count || 1} fontes`,
+              updatedAt: row.last_updated_at || row.updated_at,
+              relativeTime: formatRelativeTimePt(row.last_updated_at || row.published_at),
+              sourceCountText: `${dedupedSources.length || row.article_count || 1} ${
+                (dedupedSources.length || row.article_count || 1) === 1 ? 'fonte' : 'fontes'
+              }`,
               entities: entitiesByEventId.get(String(row.id)) || [],
-              sources: sources.map((s: any) => ({
+              sources: dedupedSources.map((s: any) => ({
                 id: s.id,
                 sourceName: s.sourceName,
                 domain: s.domain,
@@ -581,18 +807,75 @@ export default async function handler(req: any, res: any) {
                 url: s.url,
                 description: s.description,
                 publishedAt: s.publishedAt
-              }))
+              })),
+              timeline: buildTimeline(row, dedupedSources),
             };
           });
+
+          let finalEvents = mappedAll;
+          let hasMore = false;
+          let nextCursor: string | null = null;
+
+          if (sortMode === 'personalized' && authenticatedUserId) {
+            const userProfile = await loadUserPersonalizationProfile(authenticatedUserId, sqlExec);
+            const ranked = rankFeedEvents(mappedAll, userProfile, { sortMode: 'personalized' });
+            const sliced = ranked.slice(offset, offset + limit);
+            hasMore = ranked.length > offset + limit;
+            finalEvents = sliced.map((item) => ({
+              ...item.event,
+              globalRelevanceScore: item.globalScore,
+              personalRelevanceBoost: item.personalBoost,
+              personalRelevanceReason: item.personalRelevanceReason,
+              isDiscoverySlot: item.isDiscoverySlot,
+            }));
+          } else if (sortMode === 'relevance') {
+            const ranked = rankFeedEvents(mappedAll, null, { sortMode: 'relevance' });
+            const sliced = ranked.slice(offset, offset + limit);
+            hasMore = ranked.length > offset + limit;
+            finalEvents = sliced.map((item) => ({
+              ...item.event,
+              globalRelevanceScore: item.globalScore,
+            }));
+          } else {
+            hasMore = mappedAll.length > limit;
+            finalEvents = hasMore ? mappedAll.slice(0, limit) : mappedAll;
+            const lastRow = finalEvents.length > 0 ? finalEvents[finalEvents.length - 1] : null;
+            nextCursor = hasMore && lastRow ? encodeEventCursor(lastRow.publishedAt, String(lastRow.id)) : null;
+          }
+
+          attachTelemetryHeaders(res, traceCtx);
+
+          if (sortMode === 'personalized') {
+            return sendJson(
+              res,
+              200,
+              {
+                success: true,
+                count: finalEvents.length,
+                limit,
+                offset,
+                hasMore,
+                nextCursor: null,
+                sortMode,
+                personalized: true,
+                events: finalEvents,
+                source: 'postgresql_canonical'
+              },
+              {
+                'Cache-Control': 'private, no-store',
+                Vary: 'Authorization, Accept-Encoding',
+              }
+            );
+          }
 
           const etag = computeWeakEtag(
             JSON.stringify({
               c: categoryFilter || '',
+              s: sortMode,
               cur: decodedCursor ? `${decodedCursor.publishedAt}:${decodedCursor.id}` : offset,
-              items: pageRows.map((r: any) => `${r.id}:${r.updated_at || r.published_at}`),
+              items: finalEvents.map((r: any) => `${r.id}:${r.updatedAt || r.publishedAt}`),
             })
           );
-          attachTelemetryHeaders(res, traceCtx);
           const ifNoneMatch = String(req.headers?.['if-none-match'] || '').trim();
           if (ifNoneMatch && ifNoneMatch === etag) {
             res.setHeader('ETag', etag);
@@ -607,12 +890,14 @@ export default async function handler(req: any, res: any) {
             200,
             {
               success: true,
-              count: mapped.length,
+              count: finalEvents.length,
               limit,
               offset,
               hasMore,
               nextCursor,
-              events: mapped,
+              sortMode,
+              personalized: false,
+              events: finalEvents,
               source: 'postgresql_canonical'
             },
             {
@@ -625,12 +910,13 @@ export default async function handler(req: any, res: any) {
         }
       }
 
-      // 2. Fallback via Supabase Client server-side (com hidratação de entidades e fontes com colunas válidas)
+      // 2. Fallback via Supabase Client server-side
       try {
-        const client = getServerSupabase();
+        const client = getSb();
+        const queryLimit = limit + 1;
         let sbQuery = client
           .from('events')
-          .select('id, title, slug, summary, why_it_matters, published_at, updated_at, relevance_score, article_count')
+          .select('id, title, slug, summary, why_it_matters, status, published_at, updated_at, relevance_score, article_count')
           .order('published_at', { ascending: false });
 
         if (decodedCursor) {
@@ -649,15 +935,30 @@ export default async function handler(req: any, res: any) {
 
           const sbEntitiesByEvent = new Map<string, any[]>();
           const sbSourcesByEvent = new Map<string, any[]>();
+          const sbTopicByEvent = new Map<string, string>();
           const sbImageByEvent = new Map<string, string>();
           const eventIds = pageData.map((r: any) => String(r.id)).filter(Boolean);
 
           if (eventIds.length > 0) {
             try {
-              const [eeLinksRes, eaLinksRes] = await Promise.all([
+              const [eeLinksRes, eaLinksRes, etLinksRes] = await Promise.all([
                 client.from('event_entities').select('event_id, entity_id').in('event_id', eventIds),
                 client.from('event_articles').select('event_id, article_id, is_primary').in('event_id', eventIds),
+                client.from('event_topics').select('event_id, topic_id').in('event_id', eventIds),
               ]);
+
+              const etLinks = Array.isArray(etLinksRes?.data) ? etLinksRes.data : [];
+              const topicIds = Array.from(new Set(etLinks.map((l: any) => String(l.topic_id)).filter(Boolean)));
+              if (topicIds.length > 0) {
+                const { data: topRows } = await client.from('topics').select('id, name, slug').in('id', topicIds);
+                const topById = new Map((topRows || []).map((t: any) => [String(t.id), t]));
+                for (const link of etLinks) {
+                  const t = topById.get(String(link.topic_id));
+                  if (t?.name && !sbTopicByEvent.has(String(link.event_id))) {
+                    sbTopicByEvent.set(String(link.event_id), String(t.name));
+                  }
+                }
+              }
 
               const eeLinks = Array.isArray(eeLinksRes?.data) ? eeLinksRes.data : [];
               const entityIds = Array.from(new Set(eeLinks.map((l: any) => String(l.entity_id)).filter(Boolean)));
@@ -718,9 +1019,7 @@ export default async function handler(req: any, res: any) {
                   sbSourcesByEvent.set(evId, list);
                 }
               }
-            } catch (hydrateErr: any) {
-              console.warn('[Events API][Supabase fallback] Falha ao hidratar entidades/fontes:', hydrateErr?.message);
-            }
+            } catch {}
           }
 
           const events = pageData.map((row: any) => {
@@ -733,12 +1032,13 @@ export default async function handler(req: any, res: any) {
               summary: row.summary,
               whatHappened: row.summary || row.title,
               whyItMatters: row.why_it_matters || 'Fato em acompanhamento editorial.',
-              category: 'Brasil',
+              editorialState: row.status || 'DEVELOPING',
+              category: sbTopicByEvent.get(evId) || 'Brasil',
               relevanceScore: row.relevance_score || 90,
               imageUrl: sbImageByEvent.get(evId) || null,
               publishedAt: row.published_at,
               updatedAt: row.updated_at,
-              relativeTime: 'Recente',
+              relativeTime: formatRelativeTimePt(row.updated_at || row.published_at),
               sourceCountText: `${sources.length || row.article_count || 1} fonte(s)`,
               entities: sbEntitiesByEvent.get(evId) || [],
               sources
@@ -757,11 +1057,8 @@ export default async function handler(req: any, res: any) {
             source: 'supabase_client'
           });
         }
-      } catch (sbErr: any) {
-        console.warn('[Events API] Supabase fallback falhou:', sbErr?.message);
-      }
+      } catch {}
 
-      // 3. Resposta segura HTTP 200 sem erro 500 para base em inicialização ou vazia
       attachTelemetryHeaders(res, traceCtx);
       return sendJson(res, 200, {
         success: true,
@@ -771,8 +1068,6 @@ export default async function handler(req: any, res: any) {
         message: 'Nenhum acontecimento registrado até o momento.'
       });
     } catch (err: any) {
-      console.error('[Events Handler Fatal Error]', err);
-      // NUNCA disparar 500 não tratado para o cliente
       return sendJson(res, 200, {
         success: true,
         count: 0,

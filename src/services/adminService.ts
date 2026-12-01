@@ -1137,6 +1137,73 @@ export const adminService = {
       };
     }
   },
+
+  async getIntelligenceOperationsSnapshot(): Promise<{
+    success: boolean;
+    snapshot?: IntelligenceOpsSnapshotDto;
+    error?: string;
+  }> {
+    try {
+      const headers = await this.getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/intelligence-ops', {
+        method: 'GET',
+        headers,
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success || !data?.snapshot) {
+        return {
+          success: false,
+          error:
+            data?.message ||
+            data?.error ||
+            `Falha ao consultar Intelligence Engine (HTTP ${resp.status}).`,
+        };
+      }
+      return { success: true, snapshot: data.snapshot as IntelligenceOpsSnapshotDto };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Erro de rede ao consultar Intelligence Engine.',
+      };
+    }
+  },
+
+  async resolveEditorialReview(payload: {
+    reviewId: string;
+    decision: 'APPROVE_LINK' | 'REJECT_SEPARATE' | 'DISMISS';
+    note?: string;
+  }): Promise<{ success: boolean; status?: string; error?: string }> {
+    try {
+      const headers = await this.getAdminAuthHeaders();
+      if (!headers.Authorization) {
+        return {
+          success: false,
+          error: 'UNAUTHORIZED: Sessão administrativa ausente ou expirada.',
+        };
+      }
+      const resp = await fetch('/api/admin/intelligence-ops', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          action: 'resolve_review',
+          ...payload,
+        }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        return {
+          success: false,
+          error: data?.message || data?.error || `Falha ao resolver revisão (HTTP ${resp.status}).`,
+        };
+      }
+      return { success: true, status: data.status };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Erro de rede ao resolver revisão editorial.',
+      };
+    }
+  },
 };
 
 export interface OutboxStatsDto {
@@ -1582,4 +1649,86 @@ export interface ImageImportBatchDto {
   confirmedAt?: string | null;
   completedAt?: string | null;
 }
+
+export interface IntelligenceReviewItemDto {
+  id: string;
+  executionId: string;
+  articleId: string;
+  articleTitle: string;
+  articleUrl: string | null;
+  articleDomain: string | null;
+  candidateEventId: string;
+  candidateEventTitle: string | null;
+  similarityScore: number;
+  confidenceScore: number;
+  signals: Record<string, unknown>;
+  conflictFlags: string[];
+  status: string;
+  createdAt: string;
+}
+
+export interface IntelligenceOpsSnapshotDto {
+  generatedAt: string;
+  environment: {
+    nvidiaConfigured: boolean;
+    gnewsConfigured: boolean;
+    newsapiConfigured: boolean;
+    worldNewsConfigured: boolean;
+    hybridAiIngestionEnabled: boolean;
+  };
+  catalogTotals: {
+    totalEvents: number;
+    totalArticles: number;
+    eventsLast24h: number;
+    zeroSourceEvents: number;
+    avgSourcesPerEvent: number;
+    totalEntityLinks: number;
+    pendingReviews: number;
+  };
+  runsSummary24h: {
+    runs24h: number;
+    received24h: number;
+    valid24h: number;
+    duplicatesRemoved24h: number;
+    ambiguousQueued24h: number;
+    eventsCreated24h: number;
+    eventsUpdated24h: number;
+    entityLinks24h: number;
+    aiCalls24h: number;
+    aiFailures24h: number;
+    avgDurationMs24h: number;
+    failureRate24h: number;
+  };
+  recentRuns: Array<{
+    runId: string;
+    startedAt: string;
+    finishedAt: string;
+    durationMs: number;
+    articlesReceived: number;
+    articlesValid: number;
+    duplicatesRemoved: number;
+    ambiguousQueued: number;
+    eventsCreated: number;
+    eventsUpdated: number;
+    eventsUnchanged: number;
+    entityLinksCreated: number;
+    aiCallsCount: number;
+    aiFailuresCount: number;
+    sqlQueriesCount: number;
+    failedCount: number;
+    errorMessage: string | null;
+  }>;
+  pendingReviews: IntelligenceReviewItemDto[];
+  recentAudits: Array<{
+    id: string;
+    reviewId: string | null;
+    action: string;
+    actorMask: string;
+    targetEventId: string | null;
+    targetArticleId: string | null;
+    note: string | null;
+    createdAt: string;
+  }>;
+}
+
 

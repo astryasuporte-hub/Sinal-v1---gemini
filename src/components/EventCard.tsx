@@ -223,6 +223,24 @@ export const EventCard: React.FC<EventCardProps> = React.memo(({
               </span>
               <span className="text-zinc-600 select-none">·</span>
               <span className="text-zinc-400">{readingTimeMin} min de leitura</span>
+              {event.editorialState === 'CORRECTION' && (
+                <>
+                  <span className="text-zinc-600 select-none">·</span>
+                  <span className="text-amber-300 font-semibold">Correção registrada</span>
+                </>
+              )}
+              {event.editorialState === 'UPDATED' && event.whatChanged && (
+                <>
+                  <span className="text-zinc-600 select-none">·</span>
+                  <span className="text-emerald-300 font-semibold">Atualizado</span>
+                </>
+              )}
+              {event.personalRelevanceReason && (
+                <>
+                  <span className="text-zinc-600 select-none">·</span>
+                  <span className="text-zinc-300 truncate max-w-[200px]">{event.personalRelevanceReason}</span>
+                </>
+              )}
             </div>
           </div>
 
@@ -331,19 +349,32 @@ export const EventCard: React.FC<EventCardProps> = React.memo(({
           </p>
         </div>
 
-        {/* Preview Expansível de "Por que isso importa" */}
+        {/* Preview Expansível de "O que mudou" e "Por que isso importa" */}
         {isExpanded && (
           <div
-            className="pt-2 pb-1 space-y-1.5 border-t border-zinc-800/80 text-xs text-zinc-300"
+            className="pt-2 pb-1 space-y-2 border-t border-zinc-800/80 text-xs text-zinc-300"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="font-mono text-[10px] uppercase tracking-wider text-zinc-400 font-semibold flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-zinc-300"></span>
-              Por que isso importa
+            {event.whatChanged && (
+              <div className="space-y-1">
+                <div className="font-mono text-[10px] uppercase tracking-wider text-emerald-300 font-semibold flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                  O que mudou
+                </div>
+                <p className="text-xs text-zinc-200 leading-relaxed bg-zinc-950/80 p-3 rounded-xl border border-emerald-900/40 break-words">
+                  {event.whatChanged}
+                </p>
+              </div>
+            )}
+            <div className="space-y-1">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-zinc-400 font-semibold flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-zinc-300"></span>
+                Por que isso importa
+              </div>
+              <p className="text-xs text-zinc-200 leading-relaxed bg-zinc-950/80 p-3 rounded-xl border border-zinc-800/80 break-words">
+                {event.whyItMatters}
+              </p>
             </div>
-            <p className="text-xs text-zinc-200 leading-relaxed bg-zinc-950/80 p-3 rounded-xl border border-zinc-800/80 break-words">
-              {event.whyItMatters}
-            </p>
           </div>
         )}
 

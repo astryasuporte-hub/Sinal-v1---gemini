@@ -12,6 +12,7 @@ import companyLogoHandler from '../_lib/handlers/admin/companyLogo.js';
 import imageLibraryHandler from '../_lib/handlers/admin/imageLibrary.js';
 import briefingsOpsHandler from '../_lib/handlers/admin/briefingsOps.js';
 import financialOpsHandler from '../_lib/handlers/admin/financialOps.js';
+import intelligenceOpsHandler from '../_lib/handlers/admin/intelligenceOps.js';
 import processOutboxHandler from '../_lib/handlers/notifications/processOutbox.js';
 
 export default async function handler(req: any, res: any) {
@@ -29,6 +30,10 @@ export default async function handler(req: any, res: any) {
 
     if (pathname.includes('/financial-ops')) {
       return await financialOpsHandler(req, res);
+    }
+
+    if (pathname.includes('/intelligence-ops') || pathname.includes('/editorial-reviews')) {
+      return await intelligenceOpsHandler(req, res);
     }
 
     if (pathname.includes('/briefings-ops')) {

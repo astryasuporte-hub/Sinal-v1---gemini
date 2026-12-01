@@ -78,6 +78,7 @@ const ResendConfigPanel = React.lazy(() => import('./ResendConfigPanel').then((m
 const AdminCompanyManager = React.lazy(() => import('./AdminCompanyManager').then((m) => ({ default: m.AdminCompanyManager })));
 const AdminBriefingCustomizer = React.lazy(() => import('./AdminBriefingCustomizer').then((m) => ({ default: m.AdminBriefingCustomizer })));
 const AdminBriefingOpsPanel = React.lazy(() => import('./AdminBriefingOpsPanel').then((m) => ({ default: m.AdminBriefingOpsPanel })));
+const AdminIntelligencePanel = React.lazy(() => import('./AdminIntelligencePanel').then((m) => ({ default: m.AdminIntelligencePanel })));
 const AdminMobileView = React.lazy(() => import('./AdminMobileView').then((m) => ({ default: m.AdminMobileView })));
 const AdminFinancialDashboard = React.lazy(() => import('./AdminFinancialDashboard').then((m) => ({ default: m.AdminFinancialDashboard })));
 const ResendWebhookLiveMonitor = React.lazy(() => import('./ResendWebhookLiveMonitor').then((m) => ({ default: m.ResendWebhookLiveMonitor })));
@@ -215,6 +216,7 @@ const INITIAL_SECRETS: VaultSecret[] = [
 
 type AdminTab =
   | 'overview'
+  | 'intelligence'
   | 'events'
   | 'companies'
   | 'api-health'
@@ -971,6 +973,7 @@ CREATE POLICY "Usuário ou Super Admin edita o próprio perfil" ON public.profil
     badge?: string | number;
   }[] = [
     { id: 'overview', label: 'Visão geral', shortLabel: 'Geral', icon: BarChart3 },
+    { id: 'intelligence', label: 'Intelligence Engine', shortLabel: 'Inteligência', icon: Sparkles, badge: 'V2.6' },
     { id: 'trends', label: 'Tendências de Mercado', shortLabel: 'Tendências', icon: TrendingUp, badge: '30D' },
     { id: 'events', label: 'Eventos / Feed', shortLabel: 'Eventos', icon: Calendar, badge: events.length },
     { id: 'companies', label: 'Empresas & Logotipos', shortLabel: 'Empresas', icon: Building2, badge: entities.filter((e) => e.type === 'company').length },
@@ -3145,6 +3148,13 @@ CREATE POLICY "Usuário ou Super Admin edita o próprio perfil" ON public.profil
               onRefreshCatalog={onRefreshCatalog}
               onShowToast={showToast}
             />
+          </Suspense>
+        )}
+
+        {/* ================= TAB: INTELLIGENCE ENGINE V2.6 ================= */}
+        {activeAdminTab === 'intelligence' && (
+          <Suspense fallback={AdminTabFallback}>
+            <AdminIntelligencePanel />
           </Suspense>
         )}
 

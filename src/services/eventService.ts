@@ -154,16 +154,35 @@ export const eventService = {
   /**
    * Busca paginada de acontecimentos com metadata hasMore.
    */
-  async getEventsPage(options?: { limit?: number; offset?: number }): Promise<{ events: Event[]; hasMore: boolean }> {
+  async getEventsPage(options?: {
+    limit?: number;
+    offset?: number;
+    sort?: 'recent' | 'relevance' | 'personalized';
+    category?: string;
+  }): Promise<{ events: Event[]; hasMore: boolean }> {
     const limit = Math.max(1, Math.min(50, options?.limit ?? 30));
     const offset = Math.max(0, options?.offset ?? 0);
-    const cacheKey = `events:page:${limit}:${offset}`;
+    const sortParam = options?.sort ? `&sort=${encodeURIComponent(options.sort)}` : '';
+    const catParam = options?.category && options.category !== 'Todos' ? `&category=${encodeURIComponent(options.category)}` : '';
+    const cacheKey = `events:page:${limit}:${offset}:${options?.sort || 'default'}:${options?.category || 'all'}`;
 
     return dedupInFlight(cacheKey, async () => {
       try {
         const start = performance.now();
-        const proxyUrl = `/api/proxy/events?limit=${limit}&offset=${offset}`;
-        const proxyRes = await fetchWithTimeoutAndRetry(proxyUrl, { timeoutMs: 9000, retries: 1 }).catch(() => null);
+        const headers: Record<string, string> = {};
+        if (isSupabaseConfigured) {
+          try {
+            const { data } = await supabase.auth.getSession();
+            const token = data?.session?.access_token;
+            if (token) headers.Authorization = `Bearer ${token}`;
+          } catch {}
+        }
+        const proxyUrl = `/api/proxy/events?limit=${limit}&offset=${offset}${sortParam}${catParam}`;
+        const proxyRes = await fetchWithTimeoutAndRetry(proxyUrl, {
+          timeoutMs: 9000,
+          retries: 1,
+          headers: Object.keys(headers).length > 0 ? headers : undefined,
+        }).catch(() => null);
         performanceMonitor.trackApiCall('/api/proxy/events', performance.now() - start, proxyRes?.status || 0);
         if (proxyRes && proxyRes.ok) {
           const body = await proxyRes.json();
@@ -233,7 +252,12 @@ export const eventService = {
   /**
    * Busca a lista de acontecimentos (Events) cadastrados no Supabase com suas fontes e entidades reais
    */
-  async getEvents(options?: { limit?: number; offset?: number }): Promise<Event[]> {
+  async getEvents(options?: {
+    limit?: number;
+    offset?: number;
+    sort?: 'recent' | 'relevance' | 'personalized';
+    category?: string;
+  }): Promise<Event[]> {
     const page = await this.getEventsPage(options);
     return page.events;
   },

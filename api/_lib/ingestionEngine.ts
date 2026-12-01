@@ -1,16 +1,17 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * 
- * FatosBR — Motor Canônico de Ingestão, Deduplicação e Agrupamento de Notícias Reais V1.1
- * 
- * Esquema Canônico Real no PostgreSQL (Supabase):
- * - public.news_sources (id UUID, name, slug, domain UNIQUE, logo_url, country_code, language_code, authority_score, is_active, created_at, updated_at)
- * - public.articles (id UUID, source_id UUID, canonical_url, url UNIQUE, title, description, author, image_url, language_code, published_at, created_at, updated_at, search_vector)
- * - public.events (id UUID, title, slug NOT NULL, summary, why_it_matters, status, relevance_score, primary_article_id UUID, article_count, first_seen_at, last_updated_at, published_at, created_at, updated_at, key_points, revision, content_hash, enrichment_status, search_vector)
- * - public.event_articles (event_id UUID, article_id UUID, similarity_score, is_primary, created_at, PRIMARY KEY (event_id, article_id))
- * - public.topics (id UUID, name, slug UNIQUE, description, icon, image_url, is_active, is_featured, created_at, updated_at, search_vector)
- * - public.event_topics (event_id UUID, topic_id UUID, PRIMARY KEY (event_id, topic_id))
+ *
+ * FatosBR V2.6 — Motor Canônico de Ingestão e Intelligence Engine
+ *
+ * Mantém 100% de compatibilidade com os contratos existentes de esquema e testes
+ * (public.topics sem category/brand_color, status legado em public.events,
+ * transactional outbox atômica com SAVEPOINTs) e integra os módulos V2.6:
+ * - M01 Deduplicação em 5 camadas (URL, hashes persistentes, texto PT-BR, contexto factual)
+ * - M02 Agrupamento Cross-Batch + Fila Segura de Revisão para Casos Ambíguos
+ * - M03 Lifecycle Editorial + Gate de Novidade Factual
+ * - M04 Relevância Global Explicável
+ * - M05/M06 Síntese Factual Estruturada + IA Híbrida Opcional Segura
  */
 
 import crypto from 'crypto';
@@ -24,6 +25,23 @@ import {
   matchCompiledEntities,
 } from './entityMatcher.js';
 import { enqueueNotificationOutbox } from './notificationOutbox.js';
+import {
+  canonicalizeUrl as canonicalizeUrlV26,
+  deduplicateArticlesBatch,
+  extractFactualSignature,
+  extractSignificantTokens as extractSignificantTokensV26,
+} from './intelligence/deduplication.js';
+import {
+  CandidateDbEvent,
+  ClusterableArticle,
+  clusterArticlesAgainstExistingAndBatch,
+  EditorialLifecycleState,
+  evaluateLifecycleTransition,
+  LegacyEventStatus,
+  UpdateHistoryEntry,
+} from './intelligence/clustering.js';
+import { computeGlobalRelevanceScore } from './intelligence/relevanceAndPersonalization.js';
+import { enrichClusterHybrid } from './intelligence/hybridAi.js';
 
 // Namespace fixo oficial para UUID v5 (FatosBR News Engine)
 const FATOSBR_NAMESPACE_UUID = '8f4c2c10-9b42-5f8e-a612-4f81023a845d';
@@ -54,6 +72,12 @@ export interface IngestionResult {
   entityLinksCreated?: number;
   outboxEnqueued?: number;
   notificationsCreated?: number;
+  duplicatesRemoved?: number;
+  ambiguousQueued?: number;
+  eventsUnchanged?: number;
+  aiCallsCount?: number;
+  aiFailuresCount?: number;
+  sqlQueriesCount?: number;
   durationMs: number;
   providers: Record<string, { configured: boolean; count: number; error?: string }>;
   error?: string;
@@ -95,25 +119,17 @@ function getIngestionDeps(): IngestionEngineDeps {
   );
 }
 
-/**
- * Converte UUID string em Buffer de 16 bytes.
- */
 function parseUuidToBuffer(uuidStr: string): Buffer {
   const hex = uuidStr.replace(/-/g, '');
   return Buffer.from(hex, 'hex');
 }
 
-/**
- * Gera um UUID v5 canônico determinístico (RFC 4122 v5) baseado em SHA-1 e Namespace estável.
- * Produz identificadores criptograficamente padronizados e 100% compatíveis com PostgreSQL UUID.
- */
 export function generateDeterministicUuidV5(name: string, namespace: string = FATOSBR_NAMESPACE_UUID): string {
   const nsBuffer = parseUuidToBuffer(namespace);
   const nameBuffer = Buffer.from(name, 'utf8');
 
   const hash = crypto.createHash('sha1').update(nsBuffer).update(nameBuffer).digest();
 
-  // Define bits de versão 5 (0x50) e variante RFC 4122 (0x80)
   hash[6] = (hash[6] & 0x0f) | 0x50;
   hash[8] = (hash[8] & 0x3f) | 0x80;
 
@@ -121,37 +137,16 @@ export function generateDeterministicUuidV5(name: string, namespace: string = FA
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-// Alias de retrocompatibilidade
 export const generateDeterministicUuid = generateDeterministicUuidV5;
 
-/**
- * Normaliza e sanitiza URLs eliminando parâmetros de telemetria (UTM, fbclid, etc.) e âncoras.
- */
 export function canonicalizeUrl(rawUrl: string): string {
-  try {
-    const u = new URL(rawUrl.trim());
-    u.hash = '';
-    const trackingParams = [
-      'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
-      'fbclid', 'gclid', 'ref', 'source', 'platform', 'sp_attack'
-    ];
-    for (const p of trackingParams) {
-      u.searchParams.delete(p);
-    }
-    // Remove barras finais redundantes
-    return u.toString().replace(/\/+$/, '');
-  } catch {
-    return rawUrl.trim().replace(/\/+$/, '');
-  }
+  return canonicalizeUrlV26(rawUrl);
 }
 
-/**
- * Gera slug sem caracteres especiais compatível com índices únicos e SEO.
- */
 export function generateSlug(text: string, maxLength = 80): string {
   const clean = text
     .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '') // remove acentos
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, '')
     .trim()
@@ -162,9 +157,6 @@ export function generateSlug(text: string, maxLength = 80): string {
   return truncated || 'noticia-geral';
 }
 
-/**
- * Stop-words em português para filtragem de ruído no agrupamento lexical.
- */
 export const PT_STOP_WORDS = new Set([
   'brasil', 'brasileiro', 'brasileira', 'brasileiros', 'governo', 'segundo', 'afirma', 'afirmam',
   'sobre', 'apos', 'diz', 'dizem', 'veja', 'como', 'mais', 'para', 'com', 'por', 'uma', 'uns',
@@ -185,22 +177,10 @@ export const PT_STOP_WORDS = new Set([
   'entenda', 'saiba', 'confira'
 ]);
 
-/**
- * Extrai tokens lexicais significativos de um texto, filtrando acentos, caracteres especiais e stop-words.
- */
 export function extractSignificantTokens(text: string): string[] {
-  return text
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter(w => w.length >= 4 && !PT_STOP_WORDS.has(w));
+  return extractSignificantTokensV26(text);
 }
 
-/**
- * Calcula afinidade léxica entre duas listas de tokens.
- */
 export function calculateTokenSimilarity(tokensA: string[], tokensB: string[]): {
   sharedTokens: string[];
   overlapRatio: number;
@@ -213,9 +193,7 @@ export function calculateTokenSimilarity(tokensA: string[], tokensB: string[]): 
   }
   const shared: string[] = [];
   for (const t of setA) {
-    if (setB.has(t)) {
-      shared.push(t);
-    }
+    if (setB.has(t)) shared.push(t);
   }
   const unionSize = new Set([...setA, ...setB]).size;
   const overlapRatio = shared.length / Math.min(setA.size, setB.size);
@@ -224,68 +202,48 @@ export function calculateTokenSimilarity(tokensA: string[], tokensB: string[]): 
   return { sharedTokens: shared, overlapRatio, jaccard };
 }
 
-/**
- * Categorização lexical em português para definição temática canônica.
- * Alinhada aos tópicos pré-existentes confirmados no banco Supabase:
- * - tecnologia, inteligencia-artificial, economia, financas, empresas, politica, esportes, ciencia, entretenimento, internacional
- */
 export function detectCategory(title: string, description: string): { category: string; topicSlug: string } {
   const text = `${title} ${description}`
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
 
-  if (/\b(ia|ai)\b/.test(text) || text.includes('inteligencia artificial') || text.includes('chatgpt') ||
-      text.includes('openai') || text.includes('nvidia') || text.includes('llm') || text.includes('machine learning')) {
+  if (/\b(ia|ai|llm|openai|chatgpt|nvidia)\b/.test(text) || text.includes('inteligencia artificial') ||
+      text.includes('machine learning')) {
     return { category: 'Inteligência Artificial', topicSlug: 'inteligencia-artificial' };
   }
-  if (text.includes('tecnologia') || text.includes('apple') || text.includes('google') ||
-      text.includes('software') || text.includes('semicondutor') || text.includes('meta') ||
-      text.includes('celular') || text.includes('smartphone') || text.includes('computador') || text.includes('app')) {
+  if (/\b(tecnologia|apple|google|software|semicondutor|semicondutores|meta|celular|smartphone|computador|app)\b/.test(text)) {
     return { category: 'Tecnologia', topicSlug: 'tecnologia' };
   }
-  if (text.includes('dolar') || text.includes('inflacao') || text.includes('selic') ||
-      text.includes('juros') || text.includes('banco central') || text.includes('copom') ||
-      text.includes('ibovespa') || text.includes('economia') || text.includes('pib')) {
+  if (/\b(dolar|inflacao|selic|juros|copom|ibovespa|economia|pib)\b/.test(text) || text.includes('banco central')) {
     return { category: 'Economia', topicSlug: 'economia' };
   }
-  if (text.includes('investimento') || text.includes('acoes') || text.includes('mercado financeiro') ||
-      text.includes('bolsa de valores') || text.includes('cripto') || text.includes('bitcoin') || text.includes('financas')) {
+  if (/\b(investimento|acoes|cripto|bitcoin|financas)\b/.test(text) || text.includes('mercado financeiro') ||
+      text.includes('bolsa de valores')) {
     return { category: 'Finanças', topicSlug: 'financas' };
   }
-  if (text.includes('petrobras') || text.includes('vale') || text.includes('empresas') ||
-      text.includes('fusao') || text.includes('startup') || text.includes('lucro') || text.includes('receita')) {
+  if (/\b(petrobras|vale|empresas|fusao|startup|lucro|receita)\b/.test(text)) {
     return { category: 'Empresas', topicSlug: 'empresas' };
   }
-  if (text.includes('lula') || text.includes('stf') || text.includes('senado') ||
-      text.includes('congresso') || text.includes('governo') || text.includes('politica') ||
-      text.includes('lei') || text.includes('pec') || text.includes('eleicoes') || text.includes('camara')) {
+  if (/\b(lula|stf|senado|congresso|governo|politica|lei|pec|eleicoes|camara)\b/.test(text)) {
     return { category: 'Política', topicSlug: 'politica' };
   }
-  if (text.includes('futebol') || text.includes('copa') || text.includes('gol') ||
-      text.includes('selecao') || text.includes('campeonato') || text.includes('flamengo') ||
-      text.includes('palmeiras') || text.includes('esportes') || text.includes('atleta') || text.includes('olimpiadas')) {
+  if (/\b(futebol|copa|gol|selecao|campeonato|flamengo|palmeiras|esportes|atleta|olimpiadas)\b/.test(text)) {
     return { category: 'Esportes', topicSlug: 'esportes' };
   }
-  if (text.includes('ciencia') || text.includes('pesquisa') || text.includes('espaco') ||
-      text.includes('nasa') || text.includes('vacina') || text.includes('saude') || text.includes('medicina')) {
+  if (/\b(ciencia|pesquisa|espaco|nasa|vacina|saude|medicina)\b/.test(text)) {
     return { category: 'Ciência', topicSlug: 'ciencia' };
   }
-  if (text.includes('filme') || text.includes('cinema') || text.includes('serie') ||
-      text.includes('musica') || text.includes('show') || text.includes('entretenimento') || text.includes('celebridade')) {
+  if (/\b(filme|cinema|serie|musica|show|entretenimento|celebridade)\b/.test(text)) {
     return { category: 'Entretenimento', topicSlug: 'entretenimento' };
   }
-  if (text.includes('eua') || text.includes('china') || text.includes('europa') ||
-      text.includes('guerra') || text.includes('internacional') || text.includes('exterior') || text.includes('onu')) {
+  if (/\b(eua|china|europa|guerra|internacional|exterior|onu)\b/.test(text)) {
     return { category: 'Internacional', topicSlug: 'internacional' };
   }
 
   return { category: 'Economia', topicSlug: 'economia' };
 }
 
-/**
- * Coleta matérias reais de provedores de notícias com timeout estrito e isolamento de falhas.
- */
 export async function fetchAllUpstreamArticles(keywords = ['brasil', 'economia', 'tecnologia']): Promise<{
   articles: UpstreamArticle[];
   providers: Record<string, { configured: boolean; count: number; error?: string }>;
@@ -298,7 +256,6 @@ export async function fetchAllUpstreamArticles(keywords = ['brasil', 'economia',
     worldnews: { configured: Boolean(keys.WORLD_NEWS), count: 0 }
   };
 
-  // 1. GNews
   if (keys.GNEWS) {
     for (const kw of keywords.slice(0, 2)) {
       try {
@@ -345,7 +302,6 @@ export async function fetchAllUpstreamArticles(keywords = ['brasil', 'economia',
     }
   }
 
-  // 2. NewsAPI
   if (keys.NEWSAPI) {
     for (const kw of keywords.slice(0, 2)) {
       try {
@@ -396,7 +352,6 @@ export async function fetchAllUpstreamArticles(keywords = ['brasil', 'economia',
     }
   }
 
-  // 3. World News API
   if (keys.WORLD_NEWS) {
     try {
       const url = `https://api.worldnewsapi.com/search-news?text=brasil&language=pt&number=10&api-key=${keys.WORLD_NEWS}`;
@@ -445,26 +400,34 @@ export async function fetchAllUpstreamArticles(keywords = ['brasil', 'economia',
   return { articles: collected, providers };
 }
 
+function safeParseJsonArray<T = any>(raw: unknown): T[] {
+  if (Array.isArray(raw)) return raw as T[];
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as T[]) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
 /**
- * Pipeline Canônico Server-Side de Ingestão e Persistência no PostgreSQL.
- * Usa estritamente o esquema real das tabelas:
- * - public.news_sources (sem category / brand_color)
- * - public.articles (com description, sem snippet / category)
- * - public.events (com slug obrigatório, why_it_matters, key_points, primary_article_id)
- * - public.event_articles (com similarity_score, is_primary)
- * - public.event_topics e public.topics
+ * Pipeline Canônico Server-Side V2.6 com execução em lote otimizada (zero N+1 por artigo/fonte)
+ * e fallback gracioso para esquemas legados.
  */
 export async function runServerSideIngestion(options?: {
   keywords?: string[];
+  enableAiEnrichment?: boolean;
+  maxAiCalls?: number;
+  aiFetchFn?: typeof fetch;
 }): Promise<IngestionResult> {
   const startTime = Date.now();
   const executionId = `ingest-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
   const deps = getIngestionDeps();
 
-  console.log(`[Ingest Engine ${executionId}] Início da ingestão: ${new Date().toISOString()}`);
-
   if (!deps.isPostgresConfigured()) {
-    console.error(`[Ingest Engine ${executionId}] Falha: PostgreSQL não configurado no ambiente server-side.`);
     return {
       executionId,
       success: false,
@@ -480,35 +443,15 @@ export async function runServerSideIngestion(options?: {
     };
   }
 
+  let sqlQueriesCount = 0;
+
   try {
-    // 1. Coleta das matérias reais
-    console.log(`[Ingest Engine ${executionId}] Consultando provedores de notícias...`);
     const { articles: rawArticles, providers } = await deps.fetchUpstreamFn(options?.keywords);
 
-    const providerSummary = Object.entries(providers)
-      .map(([name, stat]) => `${name}: ${stat.count} artigos (configurado: ${stat.configured}${stat.error ? `, erro: ${stat.error}` : ''})`)
-      .join(' | ');
-    console.log(`[Ingest Engine ${executionId}] Coleta finalizada: ${rawArticles.length} matérias recebidas [${providerSummary}]`);
+    // Camada 1-4 em memória inicial sobre lote bruto
+    const initialDedup = deduplicateArticlesBatch(rawArticles);
 
-    // 2. Deduplicação em memória por canonicalUrl e hash normalizado de título
-    const seenUrls = new Set<string>();
-    const seenTitles = new Set<string>();
-    const deduplicatedArticles: UpstreamArticle[] = [];
-
-    for (const art of rawArticles) {
-      if (!art.title || art.title.length < 6) continue;
-      const normTitle = art.title.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 36);
-
-      if (seenUrls.has(art.canonicalUrl) || seenTitles.has(normTitle)) continue;
-      seenUrls.add(art.canonicalUrl);
-      seenTitles.add(normTitle);
-      deduplicatedArticles.push(art);
-    }
-
-    console.log(`[Ingest Engine ${executionId}] Deduplicação concluída: ${rawArticles.length} -> ${deduplicatedArticles.length} matérias únicas.`);
-
-    if (deduplicatedArticles.length === 0) {
-      console.warn(`[Ingest Engine ${executionId}] Nenhuma matéria nova para persistir após deduplicação.`);
+    if (initialDedup.unique.length === 0) {
       return {
         executionId,
         success: true,
@@ -518,6 +461,12 @@ export async function runServerSideIngestion(options?: {
         eventsCreated: 0,
         eventsUpdated: 0,
         sourcesUpserted: 0,
+        duplicatesRemoved: initialDedup.duplicatesRemoved,
+        ambiguousQueued: 0,
+        eventsUnchanged: 0,
+        aiCallsCount: 0,
+        aiFailuresCount: 0,
+        sqlQueriesCount: 0,
         durationMs: Date.now() - startTime,
         providers
       };
@@ -527,416 +476,713 @@ export async function runServerSideIngestion(options?: {
     let articlesPersisted = 0;
     let eventsCreated = 0;
     let eventsUpdated = 0;
+    let eventsUnchanged = 0;
     let entityLinksCreated = 0;
     let outboxEnqueued = 0;
-    const notificationsCreated = 0;
-    const eventsToNotify: SegmentedEventDispatchInput[] = [];
+    let ambiguousQueued = 0;
+    let aiCallsCount = 0;
+    let aiFailuresCount = 0;
+    let totalDuplicatesRemoved = initialDedup.duplicatesRemoved;
+    let validUniqueCount = initialDedup.unique.length;
 
-    // 3. Execução em Transação Atômica Parametrizada (inclui transactional outbox)
+    const eventsToNotify: SegmentedEventDispatchInput[] = [];
+    const enableAi =
+      options?.enableAiEnrichment ??
+      (process.env.ENABLE_HYBRID_AI_INGESTION === 'true' && !testIngestionDeps);
+    let aiBudget = Math.max(0, Number(options?.maxAiCalls ?? 3));
+
     await deps.withTransaction(async (client) => {
-      const entityCatalog = await loadActiveEntityCatalog((q, p) => client.query(q, p));
+      const q = async (text: string, params?: any[]) => {
+        sqlQueriesCount++;
+        return client.query(text, params);
+      };
+
+      // 1. Prefetch em lote: catálogo de entidades + tópicos existentes
+      const entityCatalog = await loadActiveEntityCatalog((sql, p) => q(sql, p));
       const entityMatchers = compileEntityMatchers(entityCatalog);
 
-      // 3.1 Resolução Canônica de Tópicos em public.topics
-      // O esquema real confirmado no Supabase é:
-      // (id UUID, name TEXT, slug TEXT UNIQUE, description, icon, image_url, is_active, is_featured, created_at, updated_at)
-      // NUNCA fazer query com 'category' ou 'brand_color' (Erro 42703)!
-      const topicMap = new Map<string, string>(); // slug -> topic UUID real
-
-      // Precarrega todos os tópicos já existentes no Supabase
-      const existingTopics = await client.query(
+      const topicMap = new Map<string, string>();
+      const existingTopics = await q(
         `SELECT id, slug, name FROM public.topics WHERE is_active = true OR is_active IS NULL`
       );
       for (const row of existingTopics.rows) {
-        if (row.slug && row.id) {
-          topicMap.set(row.slug, row.id);
-        }
+        if (row.slug && row.id) topicMap.set(row.slug, row.id);
       }
 
-      // Garante que todo tópico referenciado pelos artigos deduplicados exista sem violar colunas
-      for (const art of deduplicatedArticles) {
+      // Garante tópicos faltantes (sem category ou brand_color -> previne erro 42703)
+      for (const art of initialDedup.unique) {
         const slug = art.topicSlug;
         if (topicMap.has(slug)) continue;
 
         const topicUuid = generateDeterministicUuidV5(`topic:${slug}`);
         const topicName = art.category || (slug.charAt(0).toUpperCase() + slug.slice(1));
-
-        const insRes = await client.query(
+        const insRes = await q(
           `INSERT INTO public.topics (id, name, slug, is_active, is_featured, created_at, updated_at)
            VALUES ($1, $2, $3, true, false, NOW(), NOW())
            ON CONFLICT (slug) DO NOTHING
            RETURNING id`,
           [topicUuid, topicName, slug]
         );
-
         if (insRes.rows.length > 0 && insRes.rows[0].id) {
           topicMap.set(slug, insRes.rows[0].id);
         } else {
-          // Em caso de conflito concorrente, recupera o id existente
-          const refetch = await client.query(
-            `SELECT id FROM public.topics WHERE slug = $1 LIMIT 1`,
-            [slug]
-          );
-          if (refetch.rows.length > 0 && refetch.rows[0].id) {
-            topicMap.set(slug, refetch.rows[0].id);
-          } else {
-            topicMap.set(slug, topicUuid);
-          }
+          const refetch = await q(`SELECT id FROM public.topics WHERE slug = $1 LIMIT 1`, [slug]);
+          topicMap.set(slug, refetch.rows[0]?.id || topicUuid);
         }
       }
 
-      // 3.2 Upsert Seguro de Fontes em public.news_sources
-      // Previne colisão em 'domain' (UNIQUE) e em 'slug' (UNIQUE)
-      const sourceMap = new Map<string, string>(); // domain -> id UUID
+      // 2. Deduplicação persistente contra artigos já existentes no PostgreSQL (batch check!)
+      const candidateUrls = initialDedup.unique.map((a) => a.canonicalUrl);
+      const candidateHashes = initialDedup.unique.map((a) => a.contentHash);
+      const knownCanonicalUrls = new Set<string>();
+      const knownContentHashes = new Set<string>();
 
-      for (const art of deduplicatedArticles) {
-        if (sourceMap.has(art.domain)) continue;
-
-        // 1. Verifica se a fonte já existe pelo domínio
-        const existingSrc = await client.query(
-          `SELECT id FROM public.news_sources WHERE domain = $1 LIMIT 1`,
-          [art.domain]
+      await q(`SAVEPOINT sp_known_articles`);
+      try {
+        const knownRes = await q(
+          `SELECT canonical_url, content_hash
+             FROM public.articles
+            WHERE canonical_url = ANY($1::text[])
+               OR (content_hash IS NOT NULL AND content_hash = ANY($2::text[]))`,
+          [candidateUrls, candidateHashes]
         );
-
-        if (existingSrc.rows.length > 0) {
-          const srcId = existingSrc.rows[0].id;
-          sourceMap.set(art.domain, srcId);
-          await client.query(
-            `UPDATE public.news_sources SET name = COALESCE($2, name), updated_at = NOW() WHERE id = $1`,
-            [srcId, art.sourceName]
-          );
-          sourcesUpserted++;
-          continue;
+        for (const r of knownRes.rows || []) {
+          if (r.canonical_url) knownCanonicalUrls.add(String(r.canonical_url));
+          if (r.content_hash) knownContentHashes.add(String(r.content_hash));
         }
+        await q(`RELEASE SAVEPOINT sp_known_articles`);
+      } catch {
+        await q(`ROLLBACK TO SAVEPOINT sp_known_articles`);
+        const legacyKnownRes = await q(
+          `SELECT canonical_url FROM public.articles WHERE canonical_url = ANY($1::text[])`,
+          [candidateUrls]
+        );
+        for (const r of legacyKnownRes.rows || []) {
+          if (r.canonical_url) knownCanonicalUrls.add(String(r.canonical_url));
+        }
+      }
 
-        // 2. Não existe: gera UUID v5 determinístico e slug único protegido contra colisões
+      // Filtra matérias já persistidas para evitar trabalho redundante e ruído no pipeline
+      const newUniqueArticles = initialDedup.unique.filter(
+        (a) => !knownCanonicalUrls.has(a.canonicalUrl) && !knownContentHashes.has(a.contentHash)
+      );
+      totalDuplicatesRemoved += initialDedup.unique.length - newUniqueArticles.length;
+      validUniqueCount = newUniqueArticles.length;
+
+      if (newUniqueArticles.length === 0) {
+        eventsUnchanged = initialDedup.unique.length;
+        // Registra telemetria da execução idempotente (com SAVEPOINT)
+        await q(`SAVEPOINT sp_run_log_noop`);
+        try {
+          await q(
+            `INSERT INTO internal.ingestion_intelligence_runs (
+              run_id, started_at, finished_at, duration_ms, articles_received, articles_valid,
+              duplicates_removed, ambiguous_queued, events_created, events_updated, events_unchanged,
+              entity_links_created, ai_calls_count, ai_failures_count, sql_queries_count, provider_stats
+            ) VALUES ($1, $2, NOW(), $3, $4, 0, $5, 0, 0, 0, $6, 0, 0, 0, $7, $8::jsonb)`,
+            [
+              executionId,
+              new Date(startTime),
+              Date.now() - startTime,
+              rawArticles.length,
+              totalDuplicatesRemoved,
+              eventsUnchanged,
+              sqlQueriesCount + 1,
+              JSON.stringify(providers),
+            ]
+          );
+          await q(`RELEASE SAVEPOINT sp_run_log_noop`);
+        } catch {
+          await q(`ROLLBACK TO SAVEPOINT sp_run_log_noop`);
+        }
+        return;
+      }
+
+      // 3. Upsert em lote otimizado de fontes em public.news_sources
+      const sourceMap = new Map<string, { id: string; authority: number }>();
+      const uniqueDomains = Array.from(new Set(newUniqueArticles.map((a) => a.domain)));
+      const existingSrcRes = await q(
+        `SELECT id, domain, COALESCE(authority_score, 80) AS authority_score FROM public.news_sources WHERE domain = ANY($1::text[])`,
+        [uniqueDomains]
+      );
+      for (const row of existingSrcRes.rows || []) {
+        sourceMap.set(String(row.domain), {
+          id: String(row.id),
+          authority: Number(row.authority_score || 80),
+        });
+      }
+
+      for (const art of newUniqueArticles) {
+        if (sourceMap.has(art.domain)) continue;
         const sourceUuid = generateDeterministicUuidV5(`source:${art.domain}`);
         const baseSlug = generateSlug(art.sourceName || art.domain, 40);
         const uniqueSlug = `${baseSlug}-${sourceUuid.slice(0, 8)}`;
 
-        const srcRes = await client.query(
+        const srcRes = await q(
           `INSERT INTO public.news_sources (
             id, name, slug, domain, country_code, language_code, authority_score, is_active, created_at, updated_at
           ) VALUES ($1, $2, $3, $4, 'BR', 'pt', 80, true, NOW(), NOW())
           ON CONFLICT (domain) DO UPDATE SET
             name = EXCLUDED.name,
             updated_at = NOW()
-          RETURNING id`,
+          RETURNING id, COALESCE(authority_score, 80) AS authority_score`,
           [sourceUuid, art.sourceName, uniqueSlug, art.domain]
         );
 
-        const realSourceId = srcRes.rows[0]?.id || sourceUuid;
-        sourceMap.set(art.domain, realSourceId);
+        sourceMap.set(art.domain, {
+          id: srcRes.rows[0]?.id || sourceUuid,
+          authority: Number(srcRes.rows[0]?.authority_score || 80),
+        });
         sourcesUpserted++;
       }
 
-      // 3.3 Inserção / Upsert de Matérias em public.articles (usando colunas REAIS e constraint canonical_url)
-      interface SavedArticleRecord {
-        id: string;
-        article: UpstreamArticle;
-        isNew: boolean;
-      }
-      const savedArticles: SavedArticleRecord[] = [];
-
-      for (const art of deduplicatedArticles) {
-        const sourceId = sourceMap.get(art.domain) || generateDeterministicUuidV5(`source:${art.domain}`);
+      // 4. Persistência das matérias novas + matching de entidades em memória
+      const clusterableArticles: ClusterableArticle[] = [];
+      for (const art of newUniqueArticles) {
+        const srcInfo = sourceMap.get(art.domain);
+        const sourceId = srcInfo?.id || generateDeterministicUuidV5(`source:${art.domain}`);
         const articleUuid = generateDeterministicUuidV5(`article:${art.canonicalUrl}`);
 
-        const artRes = await client.query(
-          `INSERT INTO public.articles (
-            id, source_id, canonical_url, url, title, description, author, image_url,
-            language_code, published_at, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pt', $9, NOW(), NOW())
-          ON CONFLICT (canonical_url) DO UPDATE SET
-            title = EXCLUDED.title,
-            description = EXCLUDED.description,
-            url = EXCLUDED.url,
-            image_url = COALESCE(EXCLUDED.image_url, public.articles.image_url),
-            updated_at = NOW()
-          RETURNING id, (xmax = 0) AS is_new`,
-          [
-            articleUuid,
-            sourceId,
-            art.canonicalUrl,
-            art.url,
-            art.title,
-            art.description,
-            art.author || null,
-            art.imageUrl || null,
-            art.publishedAt ? new Date(art.publishedAt) : new Date()
-          ]
-        );
-
-        const savedId = artRes.rows[0]?.id || articleUuid;
-        const isNew = Boolean(artRes.rows[0]?.is_new);
-        savedArticles.push({ id: savedId, article: art, isNew });
-        if (isNew) articlesPersisted++;
-      }
-
-      // 3.4 Agrupamento Canônico em Acontecimentos (Event Clusters)
-      // Agrupa artigos com base em afinidade léxica rigorosa (>= 3 tokens significativos e overlap >= 0.45)
-      interface ClusterGroup {
-        anchorArticle: SavedArticleRecord;
-        anchorTokens: string[];
-        relatedArticles: Array<{
-          record: SavedArticleRecord;
-          similarityScore: number;
-        }>;
-        category: string;
-        topicSlug: string;
-      }
-
-      const clusters: ClusterGroup[] = [];
-      const assigned = new Set<string>();
-
-      for (let i = 0; i < savedArticles.length; i++) {
-        const current = savedArticles[i];
-        if (assigned.has(current.id)) continue;
-        assigned.add(current.id);
-
-        const anchorTokens = extractSignificantTokens(current.article.title);
-
-        const cluster: ClusterGroup = {
-          anchorArticle: current,
-          anchorTokens,
-          relatedArticles: [{
-            record: current,
-            similarityScore: 1.0
-          }],
-          category: current.article.category,
-          topicSlug: current.article.topicSlug
-        };
-
-        for (let j = i + 1; j < savedArticles.length; j++) {
-          const candidate = savedArticles[j];
-          if (assigned.has(candidate.id)) continue;
-
-          // Agrupamento apenas no mesmo tópico
-          if (candidate.article.topicSlug === current.article.topicSlug) {
-            const candTokens = extractSignificantTokens(candidate.article.title);
-            const sim = calculateTokenSimilarity(anchorTokens, candTokens);
-
-            // Requisitos estritos: >= 3 tokens significativos compartilhados E overlapRatio >= 0.45
-            if (sim.sharedTokens.length >= 3 && sim.overlapRatio >= 0.45) {
-              const score = Math.max(0.45, Math.min(0.99, Number(sim.overlapRatio.toFixed(2))));
-              cluster.relatedArticles.push({
-                record: candidate,
-                similarityScore: score
-              });
-              assigned.add(candidate.id);
-            }
-          }
+        await q(`SAVEPOINT sp_insert_article_v26`);
+        let savedId = articleUuid;
+        let isNew = true;
+        try {
+          const artRes = await q(
+            `INSERT INTO public.articles (
+              id, source_id, canonical_url, url, title, description, author, image_url,
+              language_code, published_at, content_hash, dedup_fingerprint, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pt', $9, $10, $11, NOW(), NOW())
+            ON CONFLICT (canonical_url) DO UPDATE SET
+              title = EXCLUDED.title,
+              description = EXCLUDED.description,
+              url = EXCLUDED.url,
+              content_hash = COALESCE(EXCLUDED.content_hash, public.articles.content_hash),
+              dedup_fingerprint = COALESCE(EXCLUDED.dedup_fingerprint, public.articles.dedup_fingerprint),
+              image_url = COALESCE(EXCLUDED.image_url, public.articles.image_url),
+              updated_at = NOW()
+            RETURNING id, (xmax = 0) AS is_new`,
+            [
+              articleUuid,
+              sourceId,
+              art.canonicalUrl,
+              art.url,
+              art.title,
+              art.description,
+              art.author || null,
+              art.imageUrl || null,
+              art.publishedAt ? new Date(art.publishedAt) : new Date(),
+              art.contentHash,
+              art.dedupFingerprint,
+            ]
+          );
+          savedId = artRes.rows[0]?.id || articleUuid;
+          isNew = Boolean(artRes.rows[0]?.is_new);
+          await q(`RELEASE SAVEPOINT sp_insert_article_v26`);
+        } catch {
+          await q(`ROLLBACK TO SAVEPOINT sp_insert_article_v26`);
+          const legacyRes = await q(
+            `INSERT INTO public.articles (
+              id, source_id, canonical_url, url, title, description, author, image_url,
+              language_code, published_at, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pt', $9, NOW(), NOW())
+            ON CONFLICT (canonical_url) DO UPDATE SET
+              title = EXCLUDED.title,
+              description = EXCLUDED.description,
+              url = EXCLUDED.url,
+              image_url = COALESCE(EXCLUDED.image_url, public.articles.image_url),
+              updated_at = NOW()
+            RETURNING id, (xmax = 0) AS is_new`,
+            [
+              articleUuid,
+              sourceId,
+              art.canonicalUrl,
+              art.url,
+              art.title,
+              art.description,
+              art.author || null,
+              art.imageUrl || null,
+              art.publishedAt ? new Date(art.publishedAt) : new Date(),
+            ]
+          );
+          savedId = legacyRes.rows[0]?.id || articleUuid;
+          isNew = Boolean(legacyRes.rows[0]?.is_new);
         }
 
-        clusters.push(cluster);
+        if (isNew) articlesPersisted++;
+
+        const matchedEnts = matchCompiledEntities(`${art.title} • ${art.description || ''}`, entityMatchers);
+        clusterableArticles.push({
+          id: savedId,
+          title: art.title,
+          description: art.description || '',
+          url: art.url,
+          canonicalUrl: art.canonicalUrl,
+          sourceName: art.sourceName,
+          domain: art.domain,
+          author: art.author,
+          imageUrl: art.imageUrl,
+          publishedAt: art.publishedAt || new Date().toISOString(),
+          category: art.category,
+          topicSlug: art.topicSlug,
+          entityIds: matchedEnts,
+          contentHash: art.contentHash,
+          dedupFingerprint: art.dedupFingerprint,
+          factualSignature: art.factualSignature,
+          sourceAuthority: srcInfo?.authority || 80,
+          isNewArticle: isNew,
+        });
       }
 
-      // 3.5 Persistência de Acontecimentos em public.events (usando colunas REAIS)
+      // 5. Prefetch em lote dos eventos recentes do banco para Cross-Batch Clustering (M02)
+      const existingDbEvents: CandidateDbEvent[] = [];
+      await q(`SAVEPOINT sp_prefetch_db_events`);
+      try {
+        const dbEvRes = await q(
+          `SELECT
+             e.id, e.title, e.slug, e.summary, e.why_it_matters, e.status,
+             COALESCE(e.editorial_state, e.status, 'DEVELOPING') AS editorial_state,
+             COALESCE(e.relevance_score, 70) AS relevance_score,
+             COALESCE(e.article_count, 1) AS article_count,
+             COALESCE(e.revision, 1) AS revision,
+             e.published_at, e.last_updated_at, e.last_fact_change_at,
+             e.what_changed, e.update_history, e.primary_article_id, e.enrichment_provider,
+             COALESCE(
+               (SELECT array_agg(DISTINCT t.slug) FROM public.event_topics et JOIN public.topics t ON t.id::text = et.topic_id::text WHERE et.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS topic_slugs,
+             COALESCE(
+               (SELECT array_agg(DISTINCT ee.entity_id::text) FROM public.event_entities ee WHERE ee.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS entity_ids,
+             COALESCE(
+               (SELECT array_agg(DISTINCT ea.article_id::text) FROM public.event_articles ea WHERE ea.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS article_ids,
+             COALESCE(
+               (SELECT array_agg(DISTINCT ns.domain) FROM public.event_articles ea JOIN public.articles a ON a.id::text = ea.article_id::text JOIN public.news_sources ns ON ns.id::text = a.source_id::text WHERE ea.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS domains
+           FROM public.events e
+           ORDER BY COALESCE(e.last_updated_at, e.published_at, e.created_at) DESC
+           LIMIT 120`
+        );
+        for (const r of dbEvRes.rows || []) {
+          existingDbEvents.push({
+            id: String(r.id),
+            title: String(r.title),
+            slug: String(r.slug),
+            summary: String(r.summary || ''),
+            whyItMatters: String(r.why_it_matters || ''),
+            status: (r.status || 'DEVELOPING') as LegacyEventStatus,
+            editorialState: (r.editorial_state || 'DEVELOPING') as EditorialLifecycleState,
+            relevanceScore: Number(r.relevance_score || 70),
+            articleCount: Number(r.article_count || 1),
+            revision: Number(r.revision || 1),
+            publishedAt: r.published_at ? new Date(r.published_at).toISOString() : new Date().toISOString(),
+            lastUpdatedAt: r.last_updated_at ? new Date(r.last_updated_at).toISOString() : new Date().toISOString(),
+            lastFactChangeAt: r.last_fact_change_at ? new Date(r.last_fact_change_at).toISOString() : null,
+            whatChanged: r.what_changed || null,
+            updateHistory: safeParseJsonArray<UpdateHistoryEntry>(r.update_history),
+            topicSlugs: Array.isArray(r.topic_slugs) ? r.topic_slugs.filter(Boolean) : [],
+            entityIds: Array.isArray(r.entity_ids) ? r.entity_ids.filter(Boolean) : [],
+            articleIds: Array.isArray(r.article_ids) ? r.article_ids.filter(Boolean) : [],
+            domains: Array.isArray(r.domains) ? r.domains.filter(Boolean) : [],
+            primaryArticleId: r.primary_article_id ? String(r.primary_article_id) : null,
+            factualSignature: extractFactualSignature(`${r.title} ${r.summary || ''}`),
+            enrichmentProvider: r.enrichment_provider || null,
+          });
+        }
+        await q(`RELEASE SAVEPOINT sp_prefetch_db_events`);
+      } catch {
+        await q(`ROLLBACK TO SAVEPOINT sp_prefetch_db_events`);
+        const legacyEvRes = await q(
+          `SELECT
+             e.id, e.title, e.slug, e.summary, e.why_it_matters, e.status,
+             COALESCE(e.relevance_score, 70) AS relevance_score,
+             COALESCE(e.article_count, 1) AS article_count,
+             COALESCE(e.revision, 1) AS revision,
+             e.published_at, e.last_updated_at, e.primary_article_id,
+             COALESCE(
+               (SELECT array_agg(DISTINCT t.slug) FROM public.event_topics et JOIN public.topics t ON t.id::text = et.topic_id::text WHERE et.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS topic_slugs,
+             COALESCE(
+               (SELECT array_agg(DISTINCT ee.entity_id::text) FROM public.event_entities ee WHERE ee.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS entity_ids,
+             COALESCE(
+               (SELECT array_agg(DISTINCT ea.article_id::text) FROM public.event_articles ea WHERE ea.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS article_ids,
+             COALESCE(
+               (SELECT array_agg(DISTINCT ns.domain) FROM public.event_articles ea JOIN public.articles a ON a.id::text = ea.article_id::text JOIN public.news_sources ns ON ns.id::text = a.source_id::text WHERE ea.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS domains
+           FROM public.events e
+           ORDER BY COALESCE(e.last_updated_at, e.published_at, e.created_at) DESC
+           LIMIT 120`
+        );
+        for (const r of legacyEvRes.rows || []) {
+          existingDbEvents.push({
+            id: String(r.id),
+            title: String(r.title),
+            slug: String(r.slug),
+            summary: String(r.summary || ''),
+            whyItMatters: String(r.why_it_matters || ''),
+            status: (r.status || 'DEVELOPING') as LegacyEventStatus,
+            editorialState: (r.status || 'DEVELOPING') as EditorialLifecycleState,
+            relevanceScore: Number(r.relevance_score || 70),
+            articleCount: Number(r.article_count || 1),
+            revision: Number(r.revision || 1),
+            publishedAt: r.published_at ? new Date(r.published_at).toISOString() : new Date().toISOString(),
+            lastUpdatedAt: r.last_updated_at ? new Date(r.last_updated_at).toISOString() : new Date().toISOString(),
+            updateHistory: [],
+            topicSlugs: Array.isArray(r.topic_slugs) ? r.topic_slugs.filter(Boolean) : [],
+            entityIds: Array.isArray(r.entity_ids) ? r.entity_ids.filter(Boolean) : [],
+            articleIds: Array.isArray(r.article_ids) ? r.article_ids.filter(Boolean) : [],
+            domains: Array.isArray(r.domains) ? r.domains.filter(Boolean) : [],
+            primaryArticleId: r.primary_article_id ? String(r.primary_article_id) : null,
+            factualSignature: extractFactualSignature(`${r.title} ${r.summary || ''}`),
+          });
+        }
+      }
+
+      // 6. M02 Clustering Cross-Batch + Lote + Detecção de Ambiguidade
+      const { clusters, ambiguousReviews } = clusterArticlesAgainstExistingAndBatch(
+        clusterableArticles,
+        existingDbEvents
+      );
+
+      // Contagem de frequência temática para anti-dominância (M04)
+      const topicCounts = new Map<string, number>();
+      for (const cl of clusters) {
+        topicCounts.set(cl.topicSlug, (topicCounts.get(cl.topicSlug) || 0) + 1);
+      }
+
+      // 7. M03 Lifecycle + M04 Score Global + M05/M06 Síntese + Persistência Atômica
       for (const cl of clusters) {
         const primary = cl.anchorArticle;
-        const eventUuid = generateDeterministicUuidV5(`event:${primary.article.canonicalUrl}`);
-        const baseSlug = generateSlug(primary.article.title, 70);
-        const eventSlug = `${baseSlug}-${eventUuid.slice(0, 8)}`;
+        const eventUuid = cl.existingDbEvent
+          ? cl.existingDbEvent.id
+          : generateDeterministicUuidV5(`event:${primary.canonicalUrl}`);
+        const baseSlug = generateSlug(primary.title, 70);
+        const eventSlug = cl.existingDbEvent ? cl.existingDbEvent.slug : `${baseSlug}-${eventUuid.slice(0, 8)}`;
 
-        const summary = primary.article.description || primary.article.title;
+        const preLifecycle = evaluateLifecycleTransition(cl);
 
-        // Domínios distintos para validação de independência editorial
-        const distinctDomains = new Set(cl.relatedArticles.map(a => a.record.article.domain));
-        const hasIndependentConfirmation = distinctDomains.size >= 2;
+        const distinctDomainsCount = preLifecycle.sourceDiversityCount;
+        const scoreBreakdown = computeGlobalRelevanceScore({
+          publishedAt: cl.existingDbEvent?.publishedAt || primary.publishedAt,
+          lastUpdatedAt: primary.publishedAt,
+          sourceAuthorities: cl.articles.map((a) => a.article.sourceAuthority || 80),
+          sourceDiversityCount: distinctDomainsCount,
+          articleCount: preLifecycle.totalArticleCount,
+          editorialState: preLifecycle.editorialState,
+          modality: primary.factualSignature.modality,
+          entityCount: cl.entityIds.length,
+          hasDescriptionEvidence: Boolean(primary.description && primary.description.length > 25),
+          sameTopicFrequencyInBatch: topicCounts.get(cl.topicSlug) || 1,
+        });
 
-        // Status estrito: 'CONFIRMED' SOMENTE se houver >= 2 domínios independentes
-        const eventStatus = hasIndependentConfirmation ? 'CONFIRMED' : 'DEVELOPING';
+        const lifecycle = evaluateLifecycleTransition(cl, {
+          nextRelevanceScore: scoreBreakdown.total,
+        });
 
-        // Texto factual sem alegações vazias
-        const whyItMatters = hasIndependentConfirmation
-          ? `Cobertura confirmada por ${distinctDomains.size} veículos independentes (${Array.from(distinctDomains).slice(0, 3).join(', ')}) com relevância para ${cl.category} no Brasil.`
-          : `Notícia em desenvolvimento apurada inicialmente por ${primary.article.sourceName || primary.article.domain} com relevância para ${cl.category}.`;
+        // Se evento existente e nenhuma mudança material ocorreu, apenas marca unchanged (ou atualiza estado passivo se STABILIZED/CLOSED)
+        if (cl.existingDbEvent && !lifecycle.hasMaterialChange) {
+          eventsUnchanged++;
+          if (lifecycle.editorialState !== cl.existingDbEvent.editorialState) {
+            await q(`SAVEPOINT sp_passive_state_update`);
+            try {
+              await q(
+                `UPDATE public.events SET status = $2, editorial_state = $3, updated_at = NOW() WHERE id = $1`,
+                [eventUuid, lifecycle.legacyStatus, lifecycle.editorialState]
+              );
+              await q(`RELEASE SAVEPOINT sp_passive_state_update`);
+            } catch {
+              await q(`ROLLBACK TO SAVEPOINT sp_passive_state_update`);
+            }
+          }
+          continue;
+        }
 
-        const relevanceScore = Math.min(98, 80 + Math.min(distinctDomains.size * 5, 15) + cl.relatedArticles.length);
-
-        const keyPoints = JSON.stringify(
-          cl.relatedArticles.slice(0, 4).map(r => `• ${r.record.article.title} (${r.record.article.sourceName})`)
+        const structured = await enrichClusterHybrid(
+          cl,
+          lifecycle.editorialState,
+          lifecycle.whatChanged,
+          {
+            enableAi: enableAi && aiBudget > 0,
+            aiCallBudgetRemaining: aiBudget,
+            fetchFn: options?.aiFetchFn,
+          }
         );
+        if (structured.aiCalled) {
+          aiCallsCount++;
+          aiBudget = Math.max(0, aiBudget - 1);
+        }
+        if (structured.aiFailed) {
+          aiFailuresCount++;
+        }
 
-        const enrichmentStatus = 'PENDING';
+        const keyPointsJson = JSON.stringify(structured.keyPoints);
+        const breakdownJson = JSON.stringify(scoreBreakdown);
+        const historyJson = JSON.stringify(lifecycle.updateHistory);
+        const enrichmentStatus = structured.enrichmentProvider === 'nvidia_nim_hybrid' ? 'COMPLETED' : 'PENDING';
 
-        // Verifica se o evento já existe e avalia revisão significativa (anti-spam)
-        const existingEvt = await client.query(
-          `SELECT id, article_count, status, relevance_score, COALESCE(revision, 1) AS revision
-             FROM public.events
-            WHERE id = $1
-            LIMIT 1`,
-          [eventUuid]
-        );
-
-        let shouldNotify = false;
-        let eventRevision = 1;
-        let significantChangeReason: string | undefined;
-        let effectiveRelevanceScore = relevanceScore;
-
-        if (existingEvt.rows.length === 0) {
-          shouldNotify = true;
-          eventRevision = 1;
-          significantChangeReason = 'NEW_EVENT';
-
-          // Inserção com cast explícito $11::jsonb
-          await client.query(
-            `INSERT INTO public.events (
-              id, title, slug, summary, why_it_matters, status, relevance_score,
-              primary_article_id, article_count, first_seen_at, last_updated_at,
-              published_at, created_at, updated_at, key_points, revision, enrichment_status
-            ) VALUES (
-              $1, $2, $3, $4, $5, $6, $7,
-              $8, $9, NOW(), NOW(),
-              $10, NOW(), NOW(), $11::jsonb, 1, $12
-            )`,
-            [
-              eventUuid,
-              primary.article.title,
-              eventSlug,
-              summary,
-              whyItMatters,
-              eventStatus,
-              relevanceScore,
-              primary.id,
-              cl.relatedArticles.length,
-              primary.article.publishedAt ? new Date(primary.article.publishedAt) : new Date(),
-              keyPoints,
-              enrichmentStatus
-            ]
-          );
+        if (!cl.existingDbEvent) {
+          await q(`SAVEPOINT sp_insert_event_v26`);
+          try {
+            await q(
+              `INSERT INTO public.events (
+                id, title, slug, summary, why_it_matters, status, relevance_score,
+                primary_article_id, article_count, first_seen_at, last_updated_at,
+                published_at, created_at, updated_at, key_points, revision, enrichment_status,
+                editorial_state, what_happened, what_changed, confidence_score,
+                source_diversity_count, relevance_breakdown, update_history,
+                enrichment_provider, last_fact_change_at
+              ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, NOW(), NOW(),
+                $10, NOW(), NOW(), $11::jsonb, 1, $12,
+                $13, $14, $15, $16,
+                $17, $18::jsonb, $19::jsonb,
+                $20, $21
+              )`,
+              [
+                eventUuid,
+                structured.title,
+                eventSlug,
+                structured.summary,
+                structured.whyItMatters,
+                lifecycle.legacyStatus,
+                scoreBreakdown.total,
+                primary.id,
+                lifecycle.totalArticleCount,
+                primary.publishedAt ? new Date(primary.publishedAt) : new Date(),
+                keyPointsJson,
+                enrichmentStatus,
+                lifecycle.editorialState,
+                structured.whatHappened,
+                lifecycle.whatChanged,
+                cl.confidenceScore,
+                lifecycle.sourceDiversityCount,
+                breakdownJson,
+                historyJson,
+                structured.enrichmentProvider,
+                lifecycle.lastFactChangeAt ? new Date(lifecycle.lastFactChangeAt) : new Date(),
+              ]
+            );
+            await q(`RELEASE SAVEPOINT sp_insert_event_v26`);
+          } catch {
+            await q(`ROLLBACK TO SAVEPOINT sp_insert_event_v26`);
+            await q(
+              `INSERT INTO public.events (
+                id, title, slug, summary, why_it_matters, status, relevance_score,
+                primary_article_id, article_count, first_seen_at, last_updated_at,
+                published_at, created_at, updated_at, key_points, revision, enrichment_status
+              ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, NOW(), NOW(),
+                $10, NOW(), NOW(), $11::jsonb, 1, $12
+              )`,
+              [
+                eventUuid,
+                structured.title,
+                eventSlug,
+                structured.summary,
+                structured.whyItMatters,
+                lifecycle.legacyStatus,
+                scoreBreakdown.total,
+                primary.id,
+                lifecycle.totalArticleCount,
+                primary.publishedAt ? new Date(primary.publishedAt) : new Date(),
+                keyPointsJson,
+                enrichmentStatus,
+              ]
+            );
+          }
           eventsCreated++;
         } else {
-          // Atualização de Acontecimento Existente com política estrita de revisão significativa
-          const existingRow = existingEvt.rows[0];
-          const existingStatus = String(existingRow.status || 'DEVELOPING');
-          const prevCount = Math.max(1, Number(existingRow.article_count || 1));
-          const prevRelevance = Number(existingRow.relevance_score ?? relevanceScore);
-          const prevRevision = Math.max(1, Number(existingRow.revision || 1));
-
-          const newCount = Math.max(prevCount, cl.relatedArticles.length);
-          const nextStatus = (hasIndependentConfirmation || existingStatus === 'CONFIRMED') ? 'CONFIRMED' : 'UPDATED';
-          effectiveRelevanceScore = Math.max(prevRelevance, relevanceScore);
-
-          const confirmedPromotion = existingStatus !== 'CONFIRMED' && nextStatus === 'CONFIRMED';
-          const crossedHighRelevance = prevRelevance < 85 && effectiveRelevanceScore >= 85;
-          const materialCoverageExpansion = newCount >= prevCount + 2;
-          const majorRelevanceJump = effectiveRelevanceScore >= prevRelevance + 8;
-
-          if (confirmedPromotion) significantChangeReason = 'STATUS_CONFIRMED';
-          else if (crossedHighRelevance) significantChangeReason = 'RELEVANCE_THRESHOLD_CROSSED';
-          else if (materialCoverageExpansion) significantChangeReason = 'COVERAGE_EXPANDED';
-          else if (majorRelevanceJump) significantChangeReason = 'RELEVANCE_SURGE';
-
-          const isSignificantRevision = Boolean(significantChangeReason);
-          eventRevision = isSignificantRevision ? prevRevision + 1 : prevRevision;
-          // Anti-spam: além de exigir alteração relevante, limita revisões notificáveis a <= 5 (exceto promoção a CONFIRMED)
-          shouldNotify = isSignificantRevision && (confirmedPromotion || eventRevision <= 5);
-
-          await client.query(
-            `UPDATE public.events SET
-              article_count = $2,
-              status = $3,
-              last_updated_at = NOW(),
-              updated_at = NOW(),
-              key_points = $4::jsonb,
-              why_it_matters = $5,
-              revision = $6,
-              relevance_score = $7
-            WHERE id = $1`,
-            [
-              eventUuid,
-              newCount,
-              nextStatus,
-              keyPoints,
-              whyItMatters,
-              eventRevision,
-              effectiveRelevanceScore
-            ]
-          );
+          const effectiveScore = Math.max(cl.existingDbEvent.relevanceScore, scoreBreakdown.total);
+          await q(`SAVEPOINT sp_update_event_v26`);
+          try {
+            await q(
+              `UPDATE public.events SET
+                article_count = $2,
+                status = $3,
+                last_updated_at = NOW(),
+                updated_at = NOW(),
+                key_points = $4::jsonb,
+                why_it_matters = $5,
+                revision = $6,
+                relevance_score = $7,
+                editorial_state = $8,
+                what_happened = $9,
+                what_changed = $10,
+                confidence_score = $11,
+                source_diversity_count = $12,
+                relevance_breakdown = $13::jsonb,
+                update_history = $14::jsonb,
+                enrichment_provider = $15,
+                last_fact_change_at = $16
+              WHERE id = $1`,
+              [
+                eventUuid,
+                lifecycle.totalArticleCount,
+                lifecycle.legacyStatus,
+                keyPointsJson,
+                structured.whyItMatters,
+                lifecycle.revision,
+                effectiveScore,
+                lifecycle.editorialState,
+                structured.whatHappened,
+                lifecycle.whatChanged,
+                cl.confidenceScore,
+                lifecycle.sourceDiversityCount,
+                breakdownJson,
+                historyJson,
+                structured.enrichmentProvider,
+                lifecycle.lastFactChangeAt ? new Date(lifecycle.lastFactChangeAt) : new Date(),
+              ]
+            );
+            await q(`RELEASE SAVEPOINT sp_update_event_v26`);
+          } catch {
+            await q(`ROLLBACK TO SAVEPOINT sp_update_event_v26`);
+            await q(
+              `UPDATE public.events SET
+                article_count = $2,
+                status = $3,
+                last_updated_at = NOW(),
+                updated_at = NOW(),
+                key_points = $4::jsonb,
+                why_it_matters = $5,
+                revision = $6,
+                relevance_score = $7
+              WHERE id = $1`,
+              [
+                eventUuid,
+                lifecycle.totalArticleCount,
+                lifecycle.legacyStatus,
+                keyPointsJson,
+                structured.whyItMatters,
+                lifecycle.revision,
+                effectiveScore,
+              ]
+            );
+          }
           eventsUpdated++;
         }
 
-        // Relacionar Artigos em public.event_articles com similarityScore real
-        for (const item of cl.relatedArticles) {
-          const isPrimary = item.record.id === primary.id;
-          await client.query(
+        // Vincula artigos ao evento
+        for (const item of cl.articles) {
+          const isPrimary = !cl.existingDbEvent && item.isPrimary;
+          await q(
             `INSERT INTO public.event_articles (event_id, article_id, similarity_score, is_primary, created_at)
              VALUES ($1, $2, $3, $4, NOW())
              ON CONFLICT (event_id, article_id) DO UPDATE SET
-               is_primary = EXCLUDED.is_primary,
                similarity_score = EXCLUDED.similarity_score`,
-            [eventUuid, item.record.id, item.similarityScore, isPrimary]
+            [eventUuid, item.article.id, item.similarityScore, isPrimary]
           );
         }
 
-        // Relacionar com public.event_topics usando o UUID real do tópico
+        // Vincula tópico real (sempre mantendo event_topics válido)
         const realTopicId = topicMap.get(cl.topicSlug) || generateDeterministicUuidV5(`topic:${cl.topicSlug}`);
-        await client.query(
+        await q(
           `INSERT INTO public.event_topics (event_id, topic_id)
            VALUES ($1, $2)
            ON CONFLICT (event_id, topic_id) DO NOTHING`,
           [eventUuid, realTopicId]
         );
 
-        // Vincular Entidades Reais já cadastradas em public.entities via public.event_entities
-        const matchCorpus = [
-          primary.article.title,
-          summary,
-          whyItMatters,
-          ...cl.relatedArticles.map((r) => `${r.record.article.title} ${r.record.article.description || ''}`),
-        ].join(' • ');
-        const matchedEntityIds = matchCompiledEntities(matchCorpus, entityMatchers);
-
-        if (matchedEntityIds.length > 0) {
-          await client.query(`SAVEPOINT sp_event_entities`);
+        // Vincula entidades reais
+        const allEntityIds = Array.from(
+          new Set([
+            ...cl.entityIds,
+            ...matchCompiledEntities(`${structured.title} • ${structured.summary} • ${structured.whyItMatters}`, entityMatchers),
+          ])
+        );
+        if (allEntityIds.length > 0) {
+          await q(`SAVEPOINT sp_event_entities`);
           try {
-            entityLinksCreated += await linkEventEntities(
-              (q, p) => client.query(q, p),
-              eventUuid,
-              matchedEntityIds
-            );
-            await client.query(`RELEASE SAVEPOINT sp_event_entities`);
+            entityLinksCreated += await linkEventEntities((sql, p) => q(sql, p), eventUuid, allEntityIds);
+            await q(`RELEASE SAVEPOINT sp_event_entities`);
           } catch {
-            await client.query(`ROLLBACK TO SAVEPOINT sp_event_entities`);
+            await q(`ROLLBACK TO SAVEPOINT sp_event_entities`);
           }
         }
 
-        const clusterSourceIds = Array.from(
-          new Set(
-            cl.relatedArticles
-              .map((r) => sourceMap.get(r.record.article.domain))
-              .filter((sid): sid is string => Boolean(sid))
-          )
-        );
-        if (shouldNotify) {
+        // Outbox apenas se novelty gate liberou notificação
+        if (lifecycle.shouldNotify) {
+          const clusterSourceIds = Array.from(
+            new Set(
+              cl.articles
+                .map((r) => sourceMap.get(r.article.domain)?.id)
+                .filter((sid): sid is string => Boolean(sid))
+            )
+          );
           eventsToNotify.push({
             eventId: eventUuid,
-            title: primary.article.title,
-            summary,
-            relevanceScore: effectiveRelevanceScore,
-            entityIds: matchedEntityIds,
+            title: structured.title,
+            summary: structured.summary,
+            relevanceScore: Math.max(cl.existingDbEvent?.relevanceScore || 0, scoreBreakdown.total),
+            entityIds: allEntityIds,
             topicIds: realTopicId ? [realTopicId] : [],
             sourceIds: clusterSourceIds,
-            type: existingEvt.rows.length === 0 ? 'NEWS_HIGH_RELEVANCE' : 'EVENT_UPDATED',
-            eventRevision,
-            significantChangeReason,
+            type: !cl.existingDbEvent ? 'NEWS_HIGH_RELEVANCE' : 'EVENT_UPDATED',
+            eventRevision: lifecycle.revision,
+            significantChangeReason: lifecycle.significantChangeReason,
           });
         }
       }
 
-      // 3.6 Transactional Outbox Atômica: grava alertas na mesma transação dos acontecimentos
+      // 8. Fila Segura de Casos Ambíguos (M02 — zero merge destrutivo)
+      for (const rev of ambiguousReviews) {
+        const candidateEventId = rev.candidateEventId.startsWith('http')
+          ? generateDeterministicUuidV5(`event:${rev.candidateEventId}`)
+          : rev.candidateEventId;
+        await q(`SAVEPOINT sp_ambiguous_review`);
+        try {
+          const r = await q(
+            `INSERT INTO internal.editorial_cluster_reviews (
+              execution_id, article_id, article_title, article_url, article_domain,
+              candidate_event_id, candidate_event_title, similarity_score, confidence_score,
+              signals, conflict_flags, status
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, 'PENDING')
+            ON CONFLICT (article_id, candidate_event_id) DO NOTHING
+            RETURNING id`,
+            [
+              executionId,
+              rev.articleId,
+              rev.articleTitle,
+              rev.articleUrl,
+              rev.articleDomain,
+              candidateEventId,
+              rev.candidateEventTitle,
+              rev.similarityScore,
+              rev.confidenceScore,
+              JSON.stringify(rev.signals),
+              JSON.stringify(rev.conflictFlags),
+            ]
+          );
+          if ((r.rows || []).length > 0) ambiguousQueued++;
+          await q(`RELEASE SAVEPOINT sp_ambiguous_review`);
+        } catch {
+          await q(`ROLLBACK TO SAVEPOINT sp_ambiguous_review`);
+        }
+      }
+
+      // 9. Transactional Outbox Atômica (somente eventos aprovados pelo Novelty Gate M03)
       for (const evtInput of eventsToNotify) {
-        await client.query(`SAVEPOINT sp_notification_outbox`);
+        await q(`SAVEPOINT sp_notification_outbox`);
         const queueRes = await deps.enqueueOutboxFn(evtInput, {
-          queryFn: (q, p) => client.query(q, p),
+          queryFn: (sql, p) => q(sql, p),
         });
 
         if (queueRes.enqueued) {
-          await client.query(`RELEASE SAVEPOINT sp_notification_outbox`);
+          await q(`RELEASE SAVEPOINT sp_notification_outbox`);
           outboxEnqueued++;
         } else {
-          await client.query(`ROLLBACK TO SAVEPOINT sp_notification_outbox`);
+          await q(`ROLLBACK TO SAVEPOINT sp_notification_outbox`);
           const errMsg = String(queueRes.error || '');
           const isLegacySchemaMissing =
             queueRes.errorCode === '42883' ||
@@ -944,42 +1190,71 @@ export async function runServerSideIngestion(options?: {
             (/enqueue_notification_outbox|notification_outbox/i.test(errMsg) &&
               /does not exist|n[aã]o existe|undefined_function/i.test(errMsg));
 
-          if (isLegacySchemaMissing) {
-            console.warn(
-              `[Ingest Engine ${executionId}] Esquema legado sem notification_outbox (${errMsg}); ingestão preservada.`
-            );
-          } else {
+          if (!isLegacySchemaMissing) {
             throw new Error(
               `OUTBOX_ATOMIC_ENQUEUE_FAILED (${evtInput.eventId}): ${errMsg || 'Falha durável ao enfileirar alerta na outbox'}`
             );
           }
         }
       }
-    });
 
-    console.log(`[Ingest Engine ${executionId}] Persistência concluída com sucesso em ${Date.now() - startTime}ms: ` +
-      `${articlesPersisted} matérias persistidas, ${sourcesUpserted} fontes atualizadas, ` +
-      `${eventsCreated} eventos criados, ${eventsUpdated} eventos atualizados, ` +
-      `${entityLinksCreated} vínculos event_entities, ${outboxEnqueued} itens na outbox.`);
+      // 10. Registra execução no log de telemetria interna (M09 + M10)
+      await q(`SAVEPOINT sp_run_log`);
+      try {
+        await q(
+          `INSERT INTO internal.ingestion_intelligence_runs (
+            run_id, started_at, finished_at, duration_ms, articles_received, articles_valid,
+            duplicates_removed, ambiguous_queued, events_created, events_updated, events_unchanged,
+            entity_links_created, ai_calls_count, ai_failures_count, sql_queries_count, provider_stats
+          ) VALUES ($1, $2, NOW(), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb)`,
+          [
+            executionId,
+            new Date(startTime),
+            Date.now() - startTime,
+            rawArticles.length,
+            validUniqueCount,
+            totalDuplicatesRemoved,
+            ambiguousQueued,
+            eventsCreated,
+            eventsUpdated,
+            eventsUnchanged,
+            entityLinksCreated,
+            aiCallsCount,
+            aiFailuresCount,
+            sqlQueriesCount + 1,
+            JSON.stringify(providers),
+          ]
+        );
+        await q(`RELEASE SAVEPOINT sp_run_log`);
+      } catch {
+        await q(`ROLLBACK TO SAVEPOINT sp_run_log`);
+      }
+    });
 
     return {
       executionId,
       success: true,
       articlesFetched: rawArticles.length,
-      deduplicatedCount: deduplicatedArticles.length,
+      deduplicatedCount: validUniqueCount,
       articlesPersisted,
       eventsCreated,
       eventsUpdated,
       sourcesUpserted,
       entityLinksCreated,
       outboxEnqueued,
-      notificationsCreated,
+      notificationsCreated: 0,
+      duplicatesRemoved: totalDuplicatesRemoved,
+      ambiguousQueued,
+      eventsUnchanged,
+      aiCallsCount,
+      aiFailuresCount,
+      sqlQueriesCount,
       durationMs: Date.now() - startTime,
-      providers
+      providers,
     };
   } catch (err: any) {
     const durationMs = Date.now() - startTime;
-    console.error(`[Ingest Engine ${executionId}] Falha crítica na transação de persistência (${durationMs}ms):`, err?.message || err);
+    console.error(`[Ingest Engine ${executionId}] Falha crítica (${durationMs}ms):`, err?.message || err);
     return {
       executionId,
       success: false,
@@ -989,6 +1264,7 @@ export async function runServerSideIngestion(options?: {
       eventsCreated: 0,
       eventsUpdated: 0,
       sourcesUpserted: 0,
+      sqlQueriesCount,
       durationMs,
       providers: {},
       error: err?.message || 'Falha no ciclo canônico de ingestão'

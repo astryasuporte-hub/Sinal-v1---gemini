@@ -1301,11 +1301,14 @@ export default function App() {
     };
   }, [entities, topics, sources]);
 
-  // Filtragem memoizada dos eventos com busca debounced
+  // Filtragem memoizada dos eventos com busca debounced e deduplicação por ID
   const visibleEvents = useMemo(() => {
     const trimmedSearch = debouncedSearchQuery.trim().toLowerCase();
+    const seenEventIds = new Set<string>();
 
     return events.filter((e) => {
+      if (!e?.id || seenEventIds.has(e.id)) return false;
+      seenEventIds.add(e.id);
       if (hiddenEventIds.has(e.id)) return false;
 
       if (trimmedSearch.length > 0) {

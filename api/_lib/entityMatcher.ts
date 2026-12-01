@@ -233,14 +233,18 @@ export async function loadActiveEntityCatalog(
 
   const aliasesByEntity = new Map<string, string[]>();
   try {
-    const aliasRes = await queryFn(`SELECT entity_id, alias FROM public.entity_aliases`);
-    for (const row of aliasRes.rows || []) {
-      const eid = String(row.entity_id || '').trim();
-      const alias = String(row.alias || '').trim();
-      if (!eid || !alias) continue;
-      const list = aliasesByEntity.get(eid) || [];
-      list.push(alias);
-      aliasesByEntity.set(eid, list);
+    const regCheck = await queryFn(`SELECT to_regclass('public.entity_aliases') AS reg`);
+    const hasTable = regCheck.rows?.[0] ? Boolean(regCheck.rows[0].reg) : true;
+    if (hasTable) {
+      const aliasRes = await queryFn(`SELECT entity_id, alias FROM public.entity_aliases`);
+      for (const row of aliasRes.rows || []) {
+        const eid = String(row.entity_id || '').trim();
+        const alias = String(row.alias || '').trim();
+        if (!eid || !alias) continue;
+        const list = aliasesByEntity.get(eid) || [];
+        list.push(alias);
+        aliasesByEntity.set(eid, list);
+      }
     }
   } catch {
     // Tabela entity_aliases pode ainda não existir antes da migração V2.4.1

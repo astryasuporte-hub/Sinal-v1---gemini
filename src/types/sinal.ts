@@ -84,6 +84,13 @@ export interface Event {
   sources: SourceReference[];
   timeline: TimelineItem[];
   relevanceScore: number;
+  globalRelevanceScore?: number;
+  personalRelevanceReason?: string | null;
+  editorialState?: string;
+  whatChanged?: string | null;
+  confidenceScore?: number;
+  sourcesConfirmedCount?: number;
+  relevanceBreakdown?: Record<string, unknown>;
   relativeTime?: string;
   sourceCountText?: string;
   isSaved?: boolean;

@@ -352,6 +352,23 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                   </span>
                 </>
               )}
+
+              {event.editorialState && (
+                <>
+                  <span className="text-zinc-700 select-none">·</span>
+                  <span className="text-zinc-300 font-mono text-[11px]">
+                    {event.editorialState === 'CONFIRMED'
+                      ? 'Confirmado'
+                      : event.editorialState === 'UPDATED'
+                        ? 'Atualizado'
+                        : event.editorialState === 'CORRECTION'
+                          ? 'Correção'
+                          : event.editorialState === 'STABILIZED'
+                            ? 'Estabilizado'
+                            : 'Em apuração'}
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
@@ -397,6 +414,18 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
 
             {event.nextSteps && (
               <p className="text-zinc-300">{event.nextSteps}</p>
+            )}
+
+            {/* Seção "O que mudou" quando houver atualização material real */}
+            {event.whatChanged && event.whatChanged.trim().length > 0 && (
+              <section className="my-6 p-4 sm:p-5 rounded-2xl bg-[#0c0d11] border border-emerald-900/50 border-l-2 border-l-emerald-400 space-y-1.5">
+                <h3 className="text-[11px] font-bold font-mono uppercase tracking-[0.12em] text-emerald-300">
+                  O que mudou
+                </h3>
+                <p className="text-sm text-zinc-200 leading-relaxed font-normal">
+                  {event.whatChanged}
+                </p>
+              </section>
             )}
 
             {/* Seção "Por que isso importa" */}
