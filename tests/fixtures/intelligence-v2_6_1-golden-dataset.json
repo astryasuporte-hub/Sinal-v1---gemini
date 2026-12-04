@@ -1,0 +1,1114 @@
+{
+  "version": "v2.6.1",
+  "description": "Conjunto supervisionado rotulado (Ground Truth) para homologação e calibração do Intelligence Engine da FatosBR em português do Brasil.",
+  "categories": ["Economia", "Tecnologia", "Política", "Empresas", "Ciência", "Nacionais"],
+  "labels": [
+    "SAME_EVENT",
+    "EVENT_UPDATE",
+    "RELATED_DIFFERENT_EVENT",
+    "UNRELATED_EVENT",
+    "INSUFFICIENT_EVIDENCE"
+  ],
+  "pairs": [
+    {
+      "id": "GD-01",
+      "category": "Economia",
+      "label": "SAME_EVENT",
+      "notes": "Mesma decisão do Copom com paráfrase BC vs Copom e 14,25%",
+      "articleA": {
+        "title": "Banco Central eleva taxa Selic para 14,25% ao ano em decisão unânime",
+        "description": "Comitê de Política Monetária anunciou aumento de 1 ponto percentual na taxa básica de juros diante de pressões inflacionárias.",
+        "domain": "valor.globo.com",
+        "topicSlug": "economia",
+        "entityIds": ["ent-bc"],
+        "publishedAt": "2026-12-03T21:30:00Z"
+      },
+      "articleB": {
+        "title": "Copom sobe juros básicos para 14,25% ao ano de forma unânime",
+        "description": "Diretoria do Banco Central confirmou elevação da Selic em 1 ponto percentual citando expectativas de inflação.",
+        "domain": "estadao.com.br",
+        "topicSlug": "economia",
+        "entityIds": ["ent-bc"],
+        "publishedAt": "2026-12-03T22:05:00Z"
+      }
+    },
+    {
+      "id": "GD-02",
+      "category": "Economia",
+      "label": "SAME_EVENT",
+      "notes": "Paráfrase IPCA IBGE com mesmo percentual e período",
+      "articleA": {
+        "title": "IPCA sobe 0,56% em novembro puxado por alimentos e energia, diz IBGE",
+        "description": "Índice oficial de inflação acumulou alta de 4,87% em 12 meses conforme divulgação desta quinta-feira.",
+        "domain": "g1.globo.com",
+        "topicSlug": "economia",
+        "entityIds": ["ent-ibge"],
+        "publishedAt": "2026-12-04T12:15:00Z"
+      },
+      "articleB": {
+        "title": "Inflação oficial do país avança 0,56% em novembro com pressão de alimentos",
+        "description": "Dados do IBGE mostram que o IPCA acelerou no mês e atingiu 4,87% no acumulado anual.",
+        "domain": "folha.uol.com.br",
+        "topicSlug": "economia",
+        "entityIds": ["ent-ibge"],
+        "publishedAt": "2026-12-04T12:40:00Z"
+      }
+    },
+    {
+      "id": "GD-03",
+      "category": "Economia",
+      "label": "SAME_EVENT",
+      "notes": "Mesma notícia sobre dólar com tópicos próximos (economia vs financas) e sem entityId prévio",
+      "articleA": {
+        "title": "Dólar fecha em queda de 1,2% e encerra sessão a R$ 5,74 após acordo fiscal",
+        "description": "Moeda americana recuou diante do real acompanhando alívio nos juros futuros e entrada de fluxo estrangeiro.",
+        "domain": "infomoney.com.br",
+        "topicSlug": "financas",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T20:10:00Z"
+      },
+      "articleB": {
+        "title": "Moeda americana recua 1,2% e termina o dia cotada a R$ 5,74",
+        "description": "Dólar perdeu força frente ao real nesta quinta-feira após apresentação do pacote de contenção fiscal.",
+        "domain": "cnnbrasil.com.br",
+        "topicSlug": "economia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T20:30:00Z"
+      }
+    },
+    {
+      "id": "GD-04",
+      "category": "Tecnologia",
+      "label": "SAME_EVENT",
+      "notes": "Lançamento de chip NVIDIA Rubin em dois portais com sinônimos chip/semicondutor/gpu",
+      "articleA": {
+        "title": "NVIDIA anuncia nova geração de chips Rubin para centros de dados de IA - TechCrunch",
+        "description": "Nova arquitetura de processadores promete reduzir o custo de inferência em modelos de linguagem.",
+        "domain": "techcrunch.com",
+        "topicSlug": "inteligencia-artificial",
+        "entityIds": ["ent-nvidia"],
+        "publishedAt": "2026-12-03T16:00:00Z"
+      },
+      "articleB": {
+        "title": "Fabricante NVIDIA revela processadores Rubin voltados a data centers de inteligência artificial",
+        "description": "Semicondutores de próxima geração reduzem consumo energético e aceleram inferência em larga escala.",
+        "domain": "canaltech.com.br",
+        "topicSlug": "tecnologia",
+        "entityIds": ["ent-nvidia"],
+        "publishedAt": "2026-12-03T17:20:00Z"
+      }
+    },
+    {
+      "id": "GD-05",
+      "category": "Tecnologia",
+      "label": "SAME_EVENT",
+      "notes": "Multa regulatória da UE contra Meta por IA/WhatsApp",
+      "articleA": {
+        "title": "União Europeia aplica multa de 798 milhões de euros na Meta por práticas no Marketplace",
+        "description": "Comissão Europeia concluiu que a empresa vinculou indevidamente o serviço de classificados ao Facebook.",
+        "domain": "reuters.com",
+        "topicSlug": "tecnologia",
+        "entityIds": ["ent-meta"],
+        "publishedAt": "2026-12-02T14:00:00Z"
+      },
+      "articleB": {
+        "title": "Comissão da UE multa Meta em 798 milhões de euros por abuso no Facebook Marketplace",
+        "description": "Reguladores europeus afirmaram que a integração automática gerou vantagem anticompetitiva.",
+        "domain": "tecnoblog.net",
+        "topicSlug": "tecnologia",
+        "entityIds": ["ent-meta"],
+        "publishedAt": "2026-12-02T15:10:00Z"
+      }
+    },
+    {
+      "id": "GD-06",
+      "category": "Política",
+      "label": "SAME_EVENT",
+      "notes": "Votação no STF sobre marco civil / redes sociais",
+      "articleA": {
+        "title": "STF retoma julgamento sobre responsabilidade das plataformas digitais por conteúdos ilegais",
+        "description": "Ministros do Supremo analisam constitucionalidade do artigo 19 do Marco Civil da Internet em plenário.",
+        "domain": "g1.globo.com",
+        "topicSlug": "politica",
+        "entityIds": ["ent-stf"],
+        "publishedAt": "2026-12-04T15:00:00Z"
+      },
+      "articleB": {
+        "title": "Supremo Tribunal Federal volta a julgar artigo 19 do Marco Civil e dever de redes sociais",
+        "description": "Corte discute limites da responsabilização civil das big techs por publicações de terceiros.",
+        "domain": "agenciabrasil.ebc.com.br",
+        "topicSlug": "politica",
+        "entityIds": ["ent-stf"],
+        "publishedAt": "2026-12-04T15:45:00Z"
+      }
+    },
+    {
+      "id": "GD-07",
+      "category": "Política",
+      "label": "SAME_EVENT",
+      "notes": "Aprovação de projeto no Senado",
+      "articleA": {
+        "title": "Senado aprova projeto que cria marco regulatório para inteligência artificial no Brasil",
+        "description": "Texto estabelece regras de transparência e classificação de risco e segue agora para a Câmara.",
+        "domain": "folha.uol.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T19:00:00Z"
+      },
+      "articleB": {
+        "title": "Senadores aprovam regulamentação da inteligência artificial e enviam proposta à Câmara",
+        "description": "Projeto define diretrizes para sistemas de alto risco e direitos autorais no país.",
+        "domain": "uol.com.br",
+        "topicSlug": "inteligencia-artificial",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T19:35:00Z"
+      }
+    },
+    {
+      "id": "GD-08",
+      "category": "Empresas",
+      "label": "SAME_EVENT",
+      "notes": "Petrobras e dividendos extraordinários de 2026",
+      "articleA": {
+        "title": "Petrobras aprova distribuição de R$ 20 bilhões em dividendos extraordinários aos acionistas",
+        "description": "Conselho de administração confirmou pagamento adicional referente ao exercício de 2025.",
+        "domain": "valor.globo.com",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-petrobras"],
+        "publishedAt": "2026-12-03T11:00:00Z"
+      },
+      "articleB": {
+        "title": "Conselho da Petrobras autoriza R$ 20 bilhões em proventos extraordinários",
+        "description": "Estatal informou que os dividendos extras serão pagos em parcela única aos investidores.",
+        "domain": "exame.com",
+        "topicSlug": "financas",
+        "entityIds": ["ent-petrobras"],
+        "publishedAt": "2026-12-03T11:30:00Z"
+      }
+    },
+    {
+      "id": "GD-09",
+      "category": "Empresas",
+      "label": "SAME_EVENT",
+      "notes": "Mesma fusão/parceria Azul e Gol ou aquisição corporativa",
+      "articleA": {
+        "title": "Embraer firma contrato de US$ 1,2 bilhão para venda de 20 jatos E195-E2 à companhia europeia",
+        "description": "Fabricante brasileira anunciou encomenda firme de aeronaves comerciais com entregas a partir de 2027.",
+        "domain": "neofeed.com.br",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-embraer"],
+        "publishedAt": "2026-12-03T09:00:00Z"
+      },
+      "articleB": {
+        "title": "Companhia aérea europeia encomenda 20 aviões E195-E2 da Embraer por US$ 1,2 bilhão",
+        "description": "Acordo firme anunciado pela fabricante brasileira prevê início das entregas em 2027.",
+        "domain": "infomoney.com.br",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-embraer"],
+        "publishedAt": "2026-12-03T09:50:00Z"
+      }
+    },
+    {
+      "id": "GD-10",
+      "category": "Ciência",
+      "label": "SAME_EVENT",
+      "notes": "Descoberta astronômica Telescópio James Webb",
+      "articleA": {
+        "title": "Telescópio James Webb detecta vapor de água na atmosfera de exoplaneta rochoso",
+        "description": "Observações da NASA e ESA identificaram assinatura química inédita a 97 anos-luz da Terra.",
+        "domain": "revistapesquisa.fapesp.br",
+        "topicSlug": "ciencia",
+        "entityIds": ["ent-nasa"],
+        "publishedAt": "2026-12-02T13:00:00Z"
+      },
+      "articleB": {
+        "title": "James Webb confirma presença de vapor d'água em exoplaneta a 97 anos-luz",
+        "description": "Pesquisa com participação da NASA revelou composição atmosférica rara fora do Sistema Solar.",
+        "domain": "galileu.globo.com",
+        "topicSlug": "ciencia",
+        "entityIds": ["ent-nasa"],
+        "publishedAt": "2026-12-02T14:40:00Z"
+      }
+    },
+    {
+      "id": "GD-11",
+      "category": "Nacionais",
+      "label": "SAME_EVENT",
+      "notes": "Apagão ou obra de infraestrutura / leilão de concessão no Brasil",
+      "articleA": {
+        "title": "Leilão da rodovia BR-381 em Minas Gerais tem proposta vencedora com desconto de 12%",
+        "description": "Concessão de 30 anos prevê R$ 9 bilhões em investimentos para duplicação de trechos críticos.",
+        "domain": "agenciabrasil.ebc.com.br",
+        "topicSlug": "economia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T16:15:00Z"
+      },
+      "articleB": {
+        "title": "Consórcio arremata concessão da BR-381 em MG após ofertar deságio de 12%",
+        "description": "Contrato de 30 anos estipula R$ 9 bilhões em obras de duplicação na rodovia mineira.",
+        "domain": "g1.globo.com",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T16:50:00Z"
+      }
+    },
+    {
+      "id": "GD-12",
+      "category": "Nacionais",
+      "label": "SAME_EVENT",
+      "notes": "Desastre / emergência climática no Rio Grande do Sul com números exatos",
+      "articleA": {
+        "title": "Defesa Civil confirma 18 municípios em alerta máximo após chuvas intensas na Serra Gaúcha",
+        "description": "Mais de 420 famílias foram desalojadas preventivamente devido à elevação dos rios.",
+        "domain": "gauchazh.clicrbs.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-04T08:00:00Z"
+      },
+      "articleB": {
+        "title": "Temporal coloca 18 cidades da Serra Gaúcha em alerta máximo e desaloja 420 famílias",
+        "description": "Boletim da Defesa Civil aponta risco de transbordamento de rios nas próximas horas.",
+        "domain": "uol.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-04T08:45:00Z"
+      }
+    },
+    {
+      "id": "GD-13",
+      "category": "Tecnologia",
+      "label": "EVENT_UPDATE",
+      "notes": "Atualização real com preço e data de chegada ao Brasil do aparelho já anunciado",
+      "articleA": {
+        "title": "Apple apresenta novo MacBook Air M4 com bateria de 18 horas e tela Liquid Retina",
+        "description": "Notebook equipado com processador M4 traz câmera de 12 MP e suporte a dois monitores externos.",
+        "domain": "macmagazine.com.br",
+        "topicSlug": "tecnologia",
+        "entityIds": ["ent-apple"],
+        "publishedAt": "2026-12-02T14:00:00Z"
+      },
+      "articleB": {
+        "title": "Apple define preço oficial e início das vendas do MacBook Air M4 no Brasil por R$ 12.999",
+        "description": "Atualização confirma que o MacBook Air M4 chega às lojas brasileiras na próxima sexta-feira a partir de R$ 12.999.",
+        "domain": "tecnoblog.net",
+        "topicSlug": "tecnologia",
+        "entityIds": ["ent-apple"],
+        "publishedAt": "2026-12-03T15:00:00Z"
+      }
+    },
+    {
+      "id": "GD-14",
+      "category": "Empresas",
+      "label": "EVENT_UPDATE",
+      "notes": "Segunda fonte confirma aquisição com novo valor final ajustado",
+      "articleA": {
+        "title": "Nubank anuncia compra da fintech Hyperplane para reforçar plataforma de dados",
+        "description": "Banco digital informou que aquisição acelera modelos proprietários de crédito no Brasil e México.",
+        "domain": "braziljournal.com",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-nubank"],
+        "publishedAt": "2026-12-02T10:00:00Z"
+      },
+      "articleB": {
+        "title": "[ATUALIZADO] Cade aprova compra da Hyperplane pelo Nubank avaliada em US$ 45 milhões",
+        "description": "Órgão antitruste liberou sem restrições a operação de US$ 45 milhões anunciada pelo Nubank.",
+        "domain": "valor.globo.com",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-nubank"],
+        "publishedAt": "2026-12-03T18:00:00Z"
+      }
+    },
+    {
+      "id": "GD-15",
+      "category": "Economia",
+      "label": "EVENT_UPDATE",
+      "notes": "Revisão / novo dado quantitativo de leilão ou arrecadação no mesmo evento",
+      "articleA": {
+        "title": "Tesouro Nacional arrecada R$ 18 bilhões em leilão de títulos prefixados nesta quinta",
+        "description": "Demanda institucional superou a oferta inicial nas colocações de curto prazo.",
+        "domain": "infomoney.com.br",
+        "topicSlug": "economia",
+        "entityIds": ["ent-tesouro"],
+        "publishedAt": "2026-12-03T14:00:00Z"
+      },
+      "articleB": {
+        "title": "Balanço final do Tesouro Nacional mostra captação ampliada para R$ 21,4 bilhões no leilão",
+        "description": "Operação complementar elevou o volume total vendido de títulos prefixados para R$ 21,4 bilhões.",
+        "domain": "valor.globo.com",
+        "topicSlug": "financas",
+        "entityIds": ["ent-tesouro"],
+        "publishedAt": "2026-12-03T19:00:00Z"
+      }
+    },
+    {
+      "id": "GD-16",
+      "category": "Nacionais",
+      "label": "EVENT_UPDATE",
+      "notes": "Atualização de balanço oficial de operação da Polícia Federal no mesmo caso",
+      "articleA": {
+        "title": "Polícia Federal deflagra operação contra fraudes previdenciárias em três estados",
+        "description": "Agentes cumprem 24 mandados de busca e apreensão em investigação iniciada no INSS.",
+        "domain": "g1.globo.com",
+        "topicSlug": "politica",
+        "entityIds": ["ent-pf"],
+        "publishedAt": "2026-12-04T07:00:00Z"
+      },
+      "articleB": {
+        "title": "Novo balanço da operação da Polícia Federal aponta bloqueio de R$ 85 milhões e 11 presos",
+        "description": "PF atualizou os números da ação contra fraudes previdenciárias após cumprimento dos mandados.",
+        "domain": "agenciabrasil.ebc.com.br",
+        "topicSlug": "politica",
+        "entityIds": ["ent-pf"],
+        "publishedAt": "2026-12-04T13:30:00Z"
+      }
+    },
+    {
+      "id": "GD-17",
+      "category": "Ciência",
+      "label": "EVENT_UPDATE",
+      "notes": "Atualização com aprovação regulatória de nova vacina ou tratamento após ensaio clínico",
+      "articleA": {
+        "title": "Instituto Butantan apresenta resultados finais de eficácia da vacina contra dengue em dose única",
+        "description": "Estudo clínico publicado apontou proteção de 79,6% contra casos sintomáticos.",
+        "domain": "agencia.fapesp.br",
+        "topicSlug": "ciencia",
+        "entityIds": ["ent-butantan"],
+        "publishedAt": "2026-12-02T11:00:00Z"
+      },
+      "articleB": {
+        "title": "Anvisa concede registro definitivo à vacina contra dengue em dose única do Instituto Butantan",
+        "description": "Liberação oficial permite início da produção de 30 milhões de doses para o SUS.",
+        "domain": "folha.uol.com.br",
+        "topicSlug": "ciencia",
+        "entityIds": ["ent-butantan"],
+        "publishedAt": "2026-12-03T16:30:00Z"
+      }
+    },
+    {
+      "id": "GD-18",
+      "category": "Tecnologia",
+      "label": "EVENT_UPDATE",
+      "notes": "Correção/errata oficial sobre falha de segurança reportada anteriormente",
+      "articleA": {
+        "title": "OpenAI investiga instabilidade global que tirou ChatGPT e API do ar por 3 horas",
+        "description": "Falha afetou autenticação corporativa e chamadas de modelos em múltiplos continentes.",
+        "domain": "theverge.com",
+        "topicSlug": "inteligencia-artificial",
+        "entityIds": ["ent-openai"],
+        "publishedAt": "2026-12-03T12:00:00Z"
+      },
+      "articleB": {
+        "title": "Errata: OpenAI esclarece que queda do ChatGPT durou 45 minutos e não expôs dados de usuários",
+        "description": "Empresa retificou comunicado inicial sobre a instabilidade global de ontem.",
+        "domain": "tecnoblog.net",
+        "topicSlug": "inteligencia-artificial",
+        "entityIds": ["ent-openai"],
+        "publishedAt": "2026-12-03T18:00:00Z"
+      }
+    },
+    {
+      "id": "GD-19",
+      "category": "Política",
+      "label": "EVENT_UPDATE",
+      "notes": "Sanção presidencial após aprovação no Congresso do mesmo texto (ou etapa seguinte com nova lei)",
+      "articleA": {
+        "title": "Câmara aprova pacote de isenção de imposto para energia solar residencial",
+        "description": "Texto que altera alíquotas para painéis fotovoltaicos segue para análise final.",
+        "domain": "poder360.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-02T20:00:00Z"
+      },
+      "articleB": {
+        "title": "Governo publica decreto que regulamenta e amplia isenção de imposto para energia solar",
+        "description": "Medida atualiza a regra aprovada na Câmara e define prazo até dezembro de 2028.",
+        "domain": "agenciabrasil.ebc.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-04T09:00:00Z"
+      }
+    },
+    {
+      "id": "GD-20",
+      "category": "Empresas",
+      "label": "EVENT_UPDATE",
+      "notes": "Atualização de recall / fechamento de acordo trabalhista com novo valor",
+      "articleA": {
+        "title": "Vale inicia plano de inspeção preventiva em três barragens em Minas Gerais",
+        "description": "Mineradora informou que protocolos de monitoramento foram ativados após chuvas na região.",
+        "domain": "estadao.com.br",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-vale"],
+        "publishedAt": "2026-12-02T10:00:00Z"
+      },
+      "articleB": {
+        "title": "Atualização: Vale amplia plano de monitoramento em MG e destina R$ 350 milhões a contenções",
+        "description": "Novo comunicado da mineradora detalha aporte de R$ 350 milhões para reforço nas estruturas.",
+        "domain": "valor.globo.com",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-vale"],
+        "publishedAt": "2026-12-03T14:00:00Z"
+      }
+    },
+    {
+      "id": "GD-21",
+      "category": "Nacionais",
+      "label": "EVENT_UPDATE",
+      "notes": "Disponibilidade / abertura de novas datas do concurso nacional",
+      "articleA": {
+        "title": "Ministério da Gestão divulga edital de Concurso Nacional Unificado com 4.200 vagas",
+        "description": "Seleção abrange cargos de nível superior em 18 órgãos públicos federais.",
+        "domain": "g1.globo.com",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-02T09:00:00Z"
+      },
+      "articleB": {
+        "title": "Concurso Nacional Unificado abre inscrições com taxa de R$ 90 e amplia oferta para 4.500 vagas",
+        "description": "Retificação do edital aumentou em 300 o número de postos disponíveis e fixou taxa de R$ 90.",
+        "domain": "agenciabrasil.ebc.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-04T10:00:00Z"
+      }
+    },
+    {
+      "id": "GD-22",
+      "category": "Ciência",
+      "label": "EVENT_UPDATE",
+      "notes": "Lançamento de foguete confirmado após adiamento anterior",
+      "articleA": {
+        "title": "SpaceX adia lançamento do foguete Starship devido a ventos fortes no Texas",
+        "description": "Janela de decolagem do voo de teste orbital foi postergada pela equipe técnica.",
+        "domain": "olhardigital.com.br",
+        "topicSlug": "ciencia",
+        "entityIds": ["ent-spacex"],
+        "publishedAt": "2026-12-02T17:00:00Z"
+      },
+      "articleB": {
+        "title": "Atualizado: SpaceX conclui com sucesso lançamento do Starship após mudança na janela no Texas",
+        "description": "Foguete decolou na nova janela aberta e atingiu órbita prevista após adiamento por ventos.",
+        "domain": "canaltech.com.br",
+        "topicSlug": "ciencia",
+        "entityIds": ["ent-spacex"],
+        "publishedAt": "2026-12-03T18:00:00Z"
+      }
+    },
+    {
+      "id": "GD-23",
+      "category": "Empresas",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Mesma empresa (Petrobras), trimestres fiscais diferentes (1T25 vs 2T25)",
+      "articleA": {
+        "title": "Petrobras registra lucro líquido de R$ 23,7 bilhões no 1T25",
+        "description": "Resultado do primeiro trimestre de 2025 refletiu maior produção no pré-sal.",
+        "domain": "valor.globo.com",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-petrobras"],
+        "publishedAt": "2026-12-03T10:00:00Z"
+      },
+      "articleB": {
+        "title": "Petrobras divulga lucro líquido de R$ 28,4 bilhões no 2T25",
+        "description": "Balanço do segundo trimestre de 2025 superou estimativas com exportação recorde.",
+        "domain": "infomoney.com.br",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-petrobras"],
+        "publishedAt": "2026-12-03T11:00:00Z"
+      }
+    },
+    {
+      "id": "GD-24",
+      "category": "Economia",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Projeção/especulação de analistas vs fato confirmado pelo Copom",
+      "articleA": {
+        "title": "Mercado projeta que Copom pode elevar Selic para 14,50% na próxima reunião",
+        "description": "Analistas do Boletim Focus estimam aperto adicional diante da alta do dólar.",
+        "domain": "infomoney.com.br",
+        "topicSlug": "economia",
+        "entityIds": ["ent-bc"],
+        "publishedAt": "2026-12-02T09:00:00Z"
+      },
+      "articleB": {
+        "title": "Copom confirma alta da Selic e fixa taxa básica em 14,25% ao ano",
+        "description": "Banco Central decidiu oficialmente elevar os juros em decisão divulgada nesta quarta-feira.",
+        "domain": "valor.globo.com",
+        "topicSlug": "economia",
+        "entityIds": ["ent-bc"],
+        "publishedAt": "2026-12-03T21:30:00Z"
+      }
+    },
+    {
+      "id": "GD-25",
+      "category": "Economia",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Direção monetária oposta (EUA/Fed corta juros vs BC Brasil sobe juros)",
+      "articleA": {
+        "title": "Banco Central do Brasil eleva Selic para 14,25% ao ano",
+        "description": "Copom aumentou a taxa básica de juros para conter inflação doméstica.",
+        "domain": "g1.globo.com",
+        "topicSlug": "economia",
+        "entityIds": ["ent-bc"],
+        "publishedAt": "2026-12-03T21:00:00Z"
+      },
+      "articleB": {
+        "title": "Fed corta taxa de juros dos EUA em 0,25 ponto percentual",
+        "description": "Banco Central americano reduziu juros básicos citando desaceleração no mercado de trabalho.",
+        "domain": "valor.globo.com",
+        "topicSlug": "economia",
+        "entityIds": ["ent-fed"],
+        "publishedAt": "2026-12-03T21:15:00Z"
+      }
+    },
+    {
+      "id": "GD-26",
+      "category": "Empresas",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Mesma empresa (Petrobras): dividendos vs licença ambiental na Margem Equatorial",
+      "articleA": {
+        "title": "Petrobras aprova pagamento de R$ 20 bilhões em dividendos extraordinários",
+        "description": "Distribuição de proventos aos acionistas foi confirmada após fechamento do mercado.",
+        "domain": "valor.globo.com",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-petrobras"],
+        "publishedAt": "2026-12-03T10:00:00Z"
+      },
+      "articleB": {
+        "title": "Petrobras recebe licença ambiental para perfuração na Margem Equatorial",
+        "description": "Autorização do órgão ambiental libera etapa exploratória em águas profundas no Amapá.",
+        "domain": "g1.globo.com",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-petrobras"],
+        "publishedAt": "2026-12-03T12:00:00Z"
+      }
+    },
+    {
+      "id": "GD-27",
+      "category": "Tecnologia",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Modelos distintos da mesma fabricante: MacBook Air M3 vs MacBook Air M4",
+      "articleA": {
+        "title": "Apple reduz preço do MacBook Air M3 no varejo brasileiro antes da Black Friday",
+        "description": "Notebook com chip M3 passa a ser vendido com desconto nas principais redes.",
+        "domain": "tecnoblog.net",
+        "topicSlug": "tecnologia",
+        "entityIds": ["ent-apple"],
+        "publishedAt": "2026-12-03T11:00:00Z"
+      },
+      "articleB": {
+        "title": "Apple lança novo MacBook Air M4 com câmera de 12 MP e cor azul-celeste",
+        "description": "Modelo inédito com chip M4 substitui geração anterior na linha oficial.",
+        "domain": "macmagazine.com.br",
+        "topicSlug": "tecnologia",
+        "entityIds": ["ent-apple"],
+        "publishedAt": "2026-12-03T14:00:00Z"
+      }
+    },
+    {
+      "id": "GD-28",
+      "category": "Tecnologia",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Mesma empresa (OpenAI): demissão/saída de executivo vs lançamento de produto",
+      "articleA": {
+        "title": "OpenAI anuncia saída de diretor de pesquisa de segurança para startup rival",
+        "description": "Executivo comunicou desligamento após três anos liderando equipe de alinhamento.",
+        "domain": "theverge.com",
+        "topicSlug": "inteligencia-artificial",
+        "entityIds": ["ent-openai"],
+        "publishedAt": "2026-12-03T10:00:00Z"
+      },
+      "articleB": {
+        "title": "OpenAI lança modelo de raciocínio otimizado para desenvolvedores na API",
+        "description": "Nova versão reduz latência em tarefas de programação e análise de código.",
+        "domain": "canaltech.com.br",
+        "topicSlug": "inteligencia-artificial",
+        "entityIds": ["ent-openai"],
+        "publishedAt": "2026-12-03T16:00:00Z"
+      }
+    },
+    {
+      "id": "GD-29",
+      "category": "Política",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Mesmo órgão (STF), temas completamente distintos (Marco Civil vs INSS/Previdência)",
+      "articleA": {
+        "title": "STF julga responsabilidade das redes sociais sobre postagens de terceiros",
+        "description": "Ministros discutem alcance do Marco Civil da Internet no plenário.",
+        "domain": "g1.globo.com",
+        "topicSlug": "politica",
+        "entityIds": ["ent-stf"],
+        "publishedAt": "2026-12-03T14:00:00Z"
+      },
+      "articleB": {
+        "title": "STF conclui julgamento da revisão da vida toda nas aposentadorias do INSS",
+        "description": "Plenário definiu regra de transição para beneficiários da Previdência Social.",
+        "domain": "estadao.com.br",
+        "topicSlug": "politica",
+        "entityIds": ["ent-stf"],
+        "publishedAt": "2026-12-03T16:00:00Z"
+      }
+    },
+    {
+      "id": "GD-30",
+      "category": "Política",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Mesma pauta (reforma tributária), mas anos/eventos diferentes e republicação antiga (> 96h)",
+      "articleA": {
+        "title": "Senado aprova regulamentação do imposto seletivo da reforma tributária",
+        "description": "Texto principal define alíquotas para bens prejudiciais à saúde e meio ambiente.",
+        "domain": "folha.uol.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T18:00:00Z"
+      },
+      "articleB": {
+        "title": "Senado aprova regulamentação do imposto seletivo da reforma tributária",
+        "description": "Texto principal define alíquotas para bens prejudiciais à saúde e meio ambiente em edição de novembro.",
+        "domain": "uol.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-11-10T18:00:00Z"
+      }
+    },
+    {
+      "id": "GD-31",
+      "category": "Empresas",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Mesma empresa (Vale): demissões vs aquisição de ativo mineral",
+      "articleA": {
+        "title": "Vale realiza corte de 300 vagas administrativas em escritório do Rio de Janeiro",
+        "description": "Programa de reestruturação busca simplificar diretoria corporativa.",
+        "domain": "exame.com",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-vale"],
+        "publishedAt": "2026-12-03T10:00:00Z"
+      },
+      "articleB": {
+        "title": "Vale conclui aquisição de participação majoritária em projeto de cobre no Pará",
+        "description": "Compra estratégica amplia capacidade de metais para transição energética.",
+        "domain": "valor.globo.com",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-vale"],
+        "publishedAt": "2026-12-03T15:00:00Z"
+      }
+    },
+    {
+      "id": "GD-32",
+      "category": "Ciência",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Mesma entidade (NASA): missão lunar Artemis vs telescópio James Webb",
+      "articleA": {
+        "title": "NASA confirma nova janela para missão tripulada Artemis II ao redor da Lua",
+        "description": "Astronautas concluirão testes integrados da cápsula Orion no Centro Espacial Kennedy.",
+        "domain": "canaltech.com.br",
+        "topicSlug": "ciencia",
+        "entityIds": ["ent-nasa"],
+        "publishedAt": "2026-12-03T12:00:00Z"
+      },
+      "articleB": {
+        "title": "NASA divulga imagens inéditas do Telescópio James Webb sobre berçário estelar",
+        "description": "Registros em infravermelho revelam formação de estrelas jovens na Nebulosa de Órion.",
+        "domain": "galileu.globo.com",
+        "topicSlug": "ciencia",
+        "entityIds": ["ent-nasa"],
+        "publishedAt": "2026-12-03T14:00:00Z"
+      }
+    },
+    {
+      "id": "GD-33",
+      "category": "Nacionais",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Eventos climáticos/defesa civil em estados distintos (Rio Grande do Sul vs Bahia)",
+      "articleA": {
+        "title": "Defesa Civil decreta alerta máximo por chuvas fortes em municípios do Rio Grande do Sul",
+        "description": "Equipes monitoram nível de rios na região serrana após precipitação acumulada.",
+        "domain": "g1.globo.com",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T10:00:00Z"
+      },
+      "articleB": {
+        "title": "Defesa Civil decreta alerta máximo por chuvas fortes no sul da Bahia",
+        "description": "Temporais provocam alagamentos e deslizamentos em cidades da costa baiana.",
+        "domain": "correio24horas.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T11:00:00Z"
+      }
+    },
+    {
+      "id": "GD-34",
+      "category": "Economia",
+      "label": "RELATED_DIFFERENT_EVENT",
+      "notes": "Indicadores econômicos distintos na mesma semana (PIB vs Taxa de Desemprego PNAD)",
+      "articleA": {
+        "title": "IBGE divulga que PIB do Brasil cresce 0,9% no terceiro trimestre",
+        "description": "Avanço da indústria e dos serviços impulsionou atividade econômica no período.",
+        "domain": "valor.globo.com",
+        "topicSlug": "economia",
+        "entityIds": ["ent-ibge"],
+        "publishedAt": "2026-12-03T09:00:00Z"
+      },
+      "articleB": {
+        "title": "IBGE aponta queda da taxa de desemprego para 6,2% na Pnad Contínua",
+        "description": "Contingente de trabalhadores ocupados com carteira assinada atingiu recorde.",
+        "domain": "g1.globo.com",
+        "topicSlug": "economia",
+        "entityIds": ["ent-ibge"],
+        "publishedAt": "2026-12-03T13:00:00Z"
+      }
+    },
+    {
+      "id": "GD-35",
+      "category": "Economia",
+      "label": "UNRELATED_EVENT",
+      "notes": "Inflação argentina vs tecnologia chip NVIDIA",
+      "articleA": {
+        "title": "Inflação mensal da Argentina desacelera para 2,7% em novembro",
+        "description": "Índice de preços ao consumidor manteve tendência de redução segundo instituto oficial.",
+        "domain": "infomoney.com.br",
+        "topicSlug": "economia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T15:00:00Z"
+      },
+      "articleB": {
+        "title": "NVIDIA inaugura laboratório de supercomputação para pesquisa climática",
+        "description": "Novo centro utiliza arquitetura acelerada por GPU para simulações meteorológicas.",
+        "domain": "canaltech.com.br",
+        "topicSlug": "tecnologia",
+        "entityIds": ["ent-nvidia"],
+        "publishedAt": "2026-12-03T16:00:00Z"
+      }
+    },
+    {
+      "id": "GD-36",
+      "category": "Tecnologia",
+      "label": "UNRELATED_EVENT",
+      "notes": "WhatsApp recurso visual vs satélite espacial europeu",
+      "articleA": {
+        "title": "WhatsApp libera transcrição automática de mensagens de áudio no Android e iOS",
+        "description": "Recurso funciona localmente no aparelho para preservar criptografia de ponta a ponta.",
+        "domain": "tecnoblog.net",
+        "topicSlug": "tecnologia",
+        "entityIds": ["ent-meta"],
+        "publishedAt": "2026-12-03T10:00:00Z"
+      },
+      "articleB": {
+        "title": "Agência Espacial Europeia lança satélite para mapear correntes oceânicas",
+        "description": "Equipamento entrou em órbita polar após decolagem bem-sucedida da Guiana Francesa.",
+        "domain": "olhardigital.com.br",
+        "topicSlug": "ciencia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T12:00:00Z"
+      }
+    },
+    {
+      "id": "GD-37",
+      "category": "Política",
+      "label": "UNRELATED_EVENT",
+      "notes": "Orçamento federal vs exportação de soja",
+      "articleA": {
+        "title": "Comissão Mista aprova relatório preliminar do Orçamento da União para 2027",
+        "description": "Parlamentares definiram prioridades de investimentos em saúde e educação.",
+        "domain": "agenciabrasil.ebc.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T14:00:00Z"
+      },
+      "articleB": {
+        "title": "Exportações brasileiras de carne bovina batem recorde histórico em novembro",
+        "description": "Embarques para a Ásia e Oriente Médio puxaram desempenho da balança comercial.",
+        "domain": "canalrural.com.br",
+        "topicSlug": "economia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T15:00:00Z"
+      }
+    },
+    {
+      "id": "GD-38",
+      "category": "Empresas",
+      "label": "UNRELATED_EVENT",
+      "notes": "Mercado Livre logística vs Banco do Brasil crédito rural",
+      "articleA": {
+        "title": "Mercado Livre abre três novos centros de distribuição no Nordeste",
+        "description": "Expansão logística visa reduzir prazos de entrega para 24 horas nas capitais.",
+        "domain": "exame.com",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-meli"],
+        "publishedAt": "2026-12-03T09:00:00Z"
+      },
+      "articleB": {
+        "title": "Banco do Brasil amplia linha de crédito rural com juros subsidiados para pequenos produtores",
+        "description": "Recursos do Plano Safra contemplam modernização de sistemas de irrigação.",
+        "domain": "valor.globo.com",
+        "topicSlug": "financas",
+        "entityIds": ["ent-bb"],
+        "publishedAt": "2026-12-03T11:00:00Z"
+      }
+    },
+    {
+      "id": "GD-39",
+      "category": "Ciência",
+      "label": "UNRELATED_EVENT",
+      "notes": "Fóssil no Brasil vs bateria de sódio",
+      "articleA": {
+        "title": "Paleontólogos identificam nova espécie de dinossauro carnívoro no interior de São Paulo",
+        "description": "Fóssil preservado data de aproximadamente 80 milhões de anos.",
+        "domain": "revistapesquisa.fapesp.br",
+        "topicSlug": "ciencia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T10:00:00Z"
+      },
+      "articleB": {
+        "title": "Pesquisadores desenvolvem bateria de íons de sódio com carregamento em 10 minutos",
+        "description": "Tecnologia dispensa lítio e reduz risco de superaquecimento em veículos elétricos.",
+        "domain": "inovacaotecnologica.com.br",
+        "topicSlug": "ciencia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T14:00:00Z"
+      }
+    },
+    {
+      "id": "GD-40",
+      "category": "Nacionais",
+      "label": "UNRELATED_EVENT",
+      "notes": "Aeroporto de Guarulhos vs Enem",
+      "articleA": {
+        "title": "Aeroporto de Guarulhos registra movimento recorde de passageiros em voos internacionais",
+        "description": "Terminal paulista recebeu 1,4 milhão de viajantes ao longo do mês passado.",
+        "domain": "g1.globo.com",
+        "topicSlug": "economia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T12:00:00Z"
+      },
+      "articleB": {
+        "title": "Inep divulga gabarito oficial das provas de linguagens e humanas do Enem",
+        "description": "Candidatos já podem conferir os cadernos de questões no portal do participante.",
+        "domain": "uol.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T13:00:00Z"
+      }
+    },
+    {
+      "id": "GD-41",
+      "category": "Empresas",
+      "label": "UNRELATED_EVENT",
+      "notes": "Ambev energia renovável vs Itaú pix parcelado",
+      "articleA": {
+        "title": "Ambev passa a operar 100% de suas cervejarias no Brasil com energia solar e eólica",
+        "description": "Meta ambiental foi atingida com contratos de autoprodução no Nordeste.",
+        "domain": "exame.com",
+        "topicSlug": "empresas",
+        "entityIds": ["ent-ambev"],
+        "publishedAt": "2026-12-03T09:00:00Z"
+      },
+      "articleB": {
+        "title": "Itaú lança nova função de pagamento recorrente automático via Pix no aplicativo",
+        "description": "Funcionalidade antecede o cronograma do Pix Automático do Banco Central.",
+        "domain": "infomoney.com.br",
+        "topicSlug": "financas",
+        "entityIds": ["ent-itau"],
+        "publishedAt": "2026-12-03T11:00:00Z"
+      }
+    },
+    {
+      "id": "GD-42",
+      "category": "Tecnologia",
+      "label": "UNRELATED_EVENT",
+      "notes": "Google Maps atualização vs ataque ransomware em hospital",
+      "articleA": {
+        "title": "Google Maps ganha avisos em tempo real sobre áreas alagadas nas grandes capitais",
+        "description": "Ferramenta usa dados colaborativos e previsão climática para sugerir rotas seguras.",
+        "domain": "techtudo.com.br",
+        "topicSlug": "tecnologia",
+        "entityIds": ["ent-google"],
+        "publishedAt": "2026-12-03T15:00:00Z"
+      },
+      "articleB": {
+        "title": "Rede de hospitais na Alemanha suspende atendimentos eletivos após ataque cibernético",
+        "description": "Autoridades investigam invasão por ransomware que paralisou prontuários digitais.",
+        "domain": "uol.com.br",
+        "topicSlug": "tecnologia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T16:00:00Z"
+      }
+    },
+    {
+      "id": "GD-43",
+      "category": "Política",
+      "label": "UNRELATED_EVENT",
+      "notes": "Acordo Mercosul-UE vs greve dos auditores",
+      "articleA": {
+        "title": "Brasil e União Europeia concluem revisão técnica do capítulo ambiental do acordo Mercosul",
+        "description": "Negociadores preparam texto final para assinatura ministerial em Montevidéu.",
+        "domain": "folha.uol.com.br",
+        "topicSlug": "internacional",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T14:00:00Z"
+      },
+      "articleB": {
+        "title": "Auditores fiscais aprovam paralisação de 48 horas nas alfândegas de portos e aeroportos",
+        "description": "Categoria reivindica regulamentação de bônus de eficiência previsto em lei.",
+        "domain": "poder360.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T15:00:00Z"
+      }
+    },
+    {
+      "id": "GD-44",
+      "category": "Nacionais",
+      "label": "UNRELATED_EVENT",
+      "notes": "Linha de metrô em SP vs vacinação escolar",
+      "articleA": {
+        "title": "Governo de São Paulo assina contrato para extensão da Linha 2-Verde do metrô até Guarulhos",
+        "description": "Obra terá cinco novas estações subterrâneas e prazo estimado de seis anos.",
+        "domain": "estadao.com.br",
+        "topicSlug": "economia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T10:00:00Z"
+      },
+      "articleB": {
+        "title": "Ministério da Saúde amplia campanha de vacinação contra HPV para adolescentes em escolas",
+        "description": "Meta é alcançar cobertura acima de 90% antes do encerramento do semestre.",
+        "domain": "agenciabrasil.ebc.com.br",
+        "topicSlug": "ciencia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T12:00:00Z"
+      }
+    },
+    {
+      "id": "GD-45",
+      "category": "Economia",
+      "label": "INSUFFICIENT_EVIDENCE",
+      "notes": "Manchetes vagas apenas citando Ibovespa/bolsa sem fato específico verificável",
+      "articleA": {
+        "title": "Ibovespa opera sem direção única na abertura desta quinta-feira",
+        "description": "Investidores acompanham agenda econômica no Brasil e exterior.",
+        "domain": "infomoney.com.br",
+        "topicSlug": "financas",
+        "entityIds": ["ent-b3"],
+        "publishedAt": "2026-12-04T13:10:00Z"
+      },
+      "articleB": {
+        "title": "Bolsa de valores oscila perto da estabilidade com foco em indicadores",
+        "description": "Mercado aguarda novas declarações de autoridades monetárias ao longo do dia.",
+        "domain": "valor.globo.com",
+        "topicSlug": "financas",
+        "entityIds": ["ent-b3"],
+        "publishedAt": "2026-12-04T15:00:00Z"
+      }
+    },
+    {
+      "id": "GD-46",
+      "category": "Empresas",
+      "label": "INSUFFICIENT_EVIDENCE",
+      "notes": "Ações da Petrobras sobem sem especificar mesmo gatilho vs outro pregão genérico",
+      "articleA": {
+        "title": "Ações da Petrobras avançam no pregão desta tarde na B3",
+        "description": "Papéis acompanham movimentação de commodities no mercado internacional.",
+        "domain": "seudinheiro.com",
+        "topicSlug": "financas",
+        "entityIds": ["ent-petrobras", "ent-b3"],
+        "publishedAt": "2026-12-03T17:00:00Z"
+      },
+      "articleB": {
+        "title": "Petrobras aparece entre as maiores altas da bolsa após revisão de corretora",
+        "description": "Relatório destacou desconto relativo da estatal frente a pares globais.",
+        "domain": "exame.com",
+        "topicSlug": "financas",
+        "entityIds": ["ent-petrobras", "ent-b3"],
+        "publishedAt": "2026-12-04T14:00:00Z"
+      }
+    },
+    {
+      "id": "GD-47",
+      "category": "Tecnologia",
+      "label": "INSUFFICIENT_EVIDENCE",
+      "notes": "Artigo genérico de opinião sobre IA vs anúncio genérico sem fato comum concreto",
+      "articleA": {
+        "title": "Como a inteligência artificial está transformando o trabalho no Brasil",
+        "description": "Especialistas avaliam desafios de requalificação profissional nos próximos anos.",
+        "domain": "exame.com",
+        "topicSlug": "inteligencia-artificial",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T09:00:00Z"
+      },
+      "articleB": {
+        "title": "Empresas brasileiras aumentam adoção de inteligência artificial no atendimento",
+        "description": "Levantamento mostra crescimento do uso de automação em centrais de suporte.",
+        "domain": "canaltech.com.br",
+        "topicSlug": "inteligencia-artificial",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T15:00:00Z"
+      }
+    },
+    {
+      "id": "GD-48",
+      "category": "Política",
+      "label": "INSUFFICIENT_EVIDENCE",
+      "notes": "Manchete curtíssima ambígua sobre reunião sem pauta detalhada",
+      "articleA": {
+        "title": "Lula se reúne com ministros no Palácio do Planalto nesta manhã",
+        "description": "Encontro a portas fechadas contou com chefes da área econômica e articulação.",
+        "domain": "cnnbrasil.com.br",
+        "topicSlug": "politica",
+        "entityIds": ["ent-lula"],
+        "publishedAt": "2026-12-04T11:00:00Z"
+      },
+      "articleB": {
+        "title": "Presidente convoca ministros para discutir agenda prioritária no Planalto",
+        "description": "Reunião ocorre antes da viagem oficial prevista para a próxima semana.",
+        "domain": "poder360.com.br",
+        "topicSlug": "politica",
+        "entityIds": ["ent-lula"],
+        "publishedAt": "2026-12-04T13:00:00Z"
+      }
+    },
+    {
+      "id": "GD-49",
+      "category": "Ciência",
+      "label": "INSUFFICIENT_EVIDENCE",
+      "notes": "Estudo vago sobre clima sem local/evento único idêntico",
+      "articleA": {
+        "title": "Estudo alerta para aquecimento acelerado dos oceanos em relatório anual",
+        "description": "Pesquisadores apontam impacto sobre recifes e regimes de chuva tropicais.",
+        "domain": "galileu.globo.com",
+        "topicSlug": "ciencia",
+        "entityIds": [],
+        "publishedAt": "2026-12-02T12:00:00Z"
+      },
+      "articleB": {
+        "title": "Cientistas analisam elevação da temperatura marinha e efeitos no clima global",
+        "description": "Artigo de revisão sintetiza medições de bóias oceânicas na última década.",
+        "domain": "folha.uol.com.br",
+        "topicSlug": "ciencia",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T16:00:00Z"
+      }
+    },
+    {
+      "id": "GD-50",
+      "category": "Nacionais",
+      "label": "INSUFFICIENT_EVIDENCE",
+      "notes": "Previsão genérica de tempo/feriado sem confirmação do mesmo evento",
+      "articleA": {
+        "title": "Previsão indica possibilidade de chuvas fortes no Sudeste no fim de semana",
+        "description": "Meteorologistas monitoram avanço de frente fria pelo litoral.",
+        "domain": "uol.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T10:00:00Z"
+      },
+      "articleB": {
+        "title": "Frente fria deve provocar queda de temperatura e ventos no Sudeste",
+        "description": "Análise aponta variação térmica entre sábado e domingo nas capitais.",
+        "domain": "cnnbrasil.com.br",
+        "topicSlug": "politica",
+        "entityIds": [],
+        "publishedAt": "2026-12-03T14:00:00Z"
+      }
+    }
+  ]
+}

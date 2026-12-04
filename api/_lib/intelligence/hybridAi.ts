@@ -177,6 +177,8 @@ export function validateAiContextAgainstSources(
 
 export interface HybridEnrichOptions {
   enableAi?: boolean;
+  dryRun?: boolean;
+  forceReenrich?: boolean;
   timeoutMs?: number;
   fetchFn?: typeof fetch;
   aiCallBudgetRemaining?: number;
@@ -192,8 +194,33 @@ export async function enrichClusterHybrid(
   options?: HybridEnrichOptions
 ): Promise<StructuredEventContext> {
   const base = buildDeterministicContext(cluster, lifecycleState, whatChanged);
+
+  const alreadyValidAi =
+    cluster.existingDbEvent?.enrichmentProvider === 'nvidia_nim_hybrid' &&
+    Boolean(cluster.existingDbEvent.summary && cluster.existingDbEvent.summary.length >= 25) &&
+    Boolean(cluster.existingDbEvent.whyItMatters && cluster.existingDbEvent.whyItMatters.length >= 20);
+
+  if (
+    alreadyValidAi &&
+    !options?.forceReenrich &&
+    lifecycleState !== 'UPDATED' &&
+    lifecycleState !== 'CORRECTION' &&
+    lifecycleState !== 'RETRACTED'
+  ) {
+    return {
+      ...base,
+      summary: cluster.existingDbEvent!.summary,
+      whatHappened: cluster.existingDbEvent!.summary,
+      whyItMatters: cluster.existingDbEvent!.whyItMatters,
+      enrichmentProvider: 'nvidia_nim_hybrid',
+      aiCalled: false,
+      aiFailed: false,
+    };
+  }
+
   const keys = getServerKeys();
   const canTryAi =
+    !options?.dryRun &&
     Boolean(options?.enableAi) &&
     Boolean(keys.NVIDIA_NIM) &&
     (options?.aiCallBudgetRemaining ?? 1) > 0 &&

@@ -1204,6 +1204,89 @@ export const adminService = {
       };
     }
   },
+
+  async runIntelligenceDryRun(options?: {
+    keywords?: string[];
+  }): Promise<{
+    success: boolean;
+    dryRun?: boolean;
+    ingestion?: IntelligenceDryRunResultDto;
+    error?: string;
+  }> {
+    try {
+      const headers = await this.getAdminAuthHeaders();
+      if (!headers.Authorization) {
+        return {
+          success: false,
+          error: 'UNAUTHORIZED: Sessão administrativa ausente ou expirada.',
+        };
+      }
+      const resp = await fetch('/api/admin/intelligence-ops', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          action: 'run_dry_run_simulation',
+          keywords: options?.keywords,
+        }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success || !data?.ingestion) {
+        return {
+          success: false,
+          error: data?.message || data?.error || `Falha na simulação Dry-Run (HTTP ${resp.status}).`,
+        };
+      }
+      return {
+        success: true,
+        dryRun: true,
+        ingestion: data.ingestion as IntelligenceDryRunResultDto,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Erro de rede ao executar simulação Dry-Run.',
+      };
+    }
+  },
+
+  async triggerServerIngestion(options?: {
+    keywords?: string[];
+    enableAiEnrichment?: boolean;
+    dryRun?: boolean;
+  }): Promise<{
+    success: boolean;
+    ingestion?: IntelligenceDryRunResultDto;
+    error?: string;
+  }> {
+    try {
+      const headers = await this.getAdminAuthHeaders();
+      if (!headers.Authorization) {
+        return { success: false, error: 'UNAUTHORIZED: Sessão administrativa ausente.' };
+      }
+      const resp = await fetch('/api/proxy/ingest', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          keywords: options?.keywords,
+          enableAiEnrichment: options?.enableAiEnrichment,
+          dryRun: Boolean(options?.dryRun),
+        }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success || !data?.ingestion) {
+        return {
+          success: false,
+          error: data?.message || data?.error || `HTTP ${resp.status}`,
+        };
+      }
+      return {
+        success: true,
+        ingestion: data.ingestion as IntelligenceDryRunResultDto,
+      };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Erro de rede ao acionar /api/proxy/ingest.' };
+    }
+  },
 };
 
 export interface OutboxStatsDto {
@@ -1667,6 +1750,46 @@ export interface IntelligenceReviewItemDto {
   createdAt: string;
 }
 
+export interface IntelligenceDryRunResultDto {
+  executionId: string;
+  dryRun?: boolean;
+  articlesFetched: number;
+  deduplicatedCount: number;
+  articlesPersisted?: number;
+  duplicatesRemoved: number;
+  ambiguousQueued: number;
+  eventsCreated: number;
+  eventsUpdated: number;
+  eventsUnchanged: number;
+  entityLinksCreated: number;
+  aiCallsCount?: number;
+  sqlQueriesCount: number;
+  comparisonsExecuted?: number;
+  comparisonsAvoided?: number;
+  clusteringDurationMs?: number;
+  durationMs: number;
+  providers?: Record<string, { configured: boolean; count: number; error?: string }>;
+  dryRunPreview?: {
+    wouldCreateEvents: number;
+    wouldUpdateEvents: number;
+    wouldKeepUnchanged: number;
+    wouldQueueAmbiguous: number;
+    wouldLinkEntities: number;
+    decisions: Array<{
+      clusterKey: string;
+      action: 'CREATE_EVENT' | 'UPDATE_EVENT' | 'UNCHANGED';
+      matchedEventId?: string | null;
+      title: string;
+      articlesCount: number;
+      domains: string[];
+      editorialState: string;
+      confidenceScore: number;
+      matchedEntityIds: string[];
+    }>;
+  };
+  error?: string;
+}
+
 export interface IntelligenceOpsSnapshotDto {
   generatedAt: string;
   environment: {
@@ -1681,9 +1804,15 @@ export interface IntelligenceOpsSnapshotDto {
     totalArticles: number;
     eventsLast24h: number;
     zeroSourceEvents: number;
+    multiSourceEvents?: number;
+    eventsWithArticlesCount?: number;
     avgSourcesPerEvent: number;
     totalEntityLinks: number;
+    eventsWithoutEntityLinks?: number;
+    entityLinkCoveragePct?: number;
     pendingReviews: number;
+    oldestEventAt?: string | null;
+    newestEventAt?: string | null;
   };
   runsSummary24h: {
     runs24h: number;
@@ -1697,7 +1826,23 @@ export interface IntelligenceOpsSnapshotDto {
     aiCalls24h: number;
     aiFailures24h: number;
     avgDurationMs24h: number;
+    avgSqlQueries24h?: number;
     failureRate24h: number;
+  };
+  providerUsage24h?: {
+    gnews: number;
+    newsapi: number;
+    worldnews: number;
+  };
+  benchmarkSummary?: {
+    datasetVersion: string;
+    totalPairs: number;
+    precisionPct: number;
+    recallPct: number;
+    f1Pct: number;
+    falseMergeRatePct: number;
+    baselineF1Pct: number;
+    baselineRecallPct: number;
   };
   recentRuns: Array<{
     runId: string;
@@ -1730,5 +1875,6 @@ export interface IntelligenceOpsSnapshotDto {
     createdAt: string;
   }>;
 }
+
 
 

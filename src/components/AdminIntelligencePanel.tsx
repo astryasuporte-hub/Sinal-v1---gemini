@@ -2,9 +2,10 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * FatosBR V2.6 — Admin Intelligence Center UI (M09)
- * Painel operacional para qualidade editorial, telemetria de ingestão,
- * IA híbrida e fila segura de revisão de agrupamentos ambíguos.
+ * FatosBR V2.6.1 — Admin Intelligence Center UI (M10)
+ * Painel operacional para qualidade editorial, convergência multi-fonte,
+ * cobertura de entidades, telemetria histórica vs V2.6+, benchmark supervisionado
+ * e simulação Dry-Run 100% segura (zero escrita).
  */
 
 import React, { useEffect, useState, useCallback } from 'react';
@@ -19,11 +20,15 @@ import {
   Clock,
   XCircle,
   ExternalLink,
+  Play,
+  Database,
+  Award,
 } from 'lucide-react';
 import {
   adminService,
   IntelligenceOpsSnapshotDto,
   IntelligenceReviewItemDto,
+  IntelligenceDryRunResultDto,
 } from '../services/adminService';
 
 export const AdminIntelligencePanel: React.FC = () => {
@@ -31,6 +36,8 @@ export const AdminIntelligencePanel: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [runningDryRun, setRunningDryRun] = useState(false);
+  const [dryRunResult, setDryRunResult] = useState<IntelligenceDryRunResultDto | null>(null);
   const [actionBanner, setActionBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const loadSnapshot = useCallback(async () => {
@@ -79,27 +86,66 @@ export const AdminIntelligencePanel: React.FC = () => {
     }
   };
 
+  const handleRunDryRun = async () => {
+    setRunningDryRun(true);
+    setActionBanner(null);
+    const res = await adminService.runIntelligenceDryRun();
+    setRunningDryRun(false);
+
+    if (res.success && res.ingestion) {
+      setDryRunResult(res.ingestion);
+      setActionBanner({
+        type: 'ok',
+        text: `Simulação Dry-Run executada com segurança (zero escrita no banco e zero chamadas pagas de IA): ${res.ingestion.articlesFetched} matérias analisadas em ${res.ingestion.durationMs}ms.`,
+      });
+    } else {
+      setActionBanner({
+        type: 'err',
+        text: res.error || 'Falha ao executar simulação Dry-Run.',
+      });
+    }
+  };
+
+  const multiSourcePct =
+    snapshot && snapshot.catalogTotals.totalEvents > 0
+      ? (
+          ((snapshot.catalogTotals.multiSourceEvents || 0) / snapshot.catalogTotals.totalEvents) *
+          100
+        ).toFixed(1)
+      : '0.0';
+
   return (
     <div className="space-y-6">
       <div className="p-5 rounded-2xl bg-[#0e1320] border border-[#182136] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-white font-semibold text-base">
             <Sparkles className="w-5 h-5 text-emerald-400" />
-            <span>Intelligence Engine V2.6 — Saúde Editorial & Fila de Revisão</span>
+            <span>Intelligence Engine V2.6.1 — Saúde Editorial & Convergência</span>
           </div>
           <p className="text-xs text-zinc-400">
-            Monitoramento de deduplicação, agrupamento multi-fonte, IA híbrida com fallback determinístico e revisão humana sem merge destrutivo.
+            Separação clara entre Catálogo Histórico Total e Telemetria V2.6+ (pós-migração), com simulação Dry-Run segura e fila editorial sem merge destrutivo.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={loadSnapshot}
-          disabled={loading}
-          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-white transition cursor-pointer disabled:opacity-50"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>Atualizar Telemetria</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleRunDryRun}
+            disabled={runningDryRun}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-xs font-medium text-emerald-200 transition cursor-pointer disabled:opacity-50"
+          >
+            <Play className={`w-3.5 h-3.5 ${runningDryRun ? 'animate-pulse' : ''}`} />
+            <span>{runningDryRun ? 'Simulando...' : 'Simular Ingestão (Dry-Run)'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={loadSnapshot}
+            disabled={loading}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-white transition cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Atualizar Telemetria</span>
+          </button>
+        </div>
       </div>
 
       {actionBanner && (
@@ -125,12 +171,99 @@ export const AdminIntelligencePanel: React.FC = () => {
         </div>
       )}
 
+      {dryRunResult && (
+        <div className="p-5 rounded-2xl bg-[#0e1320] border border-emerald-700/40 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-emerald-300">
+              <ShieldCheck className="w-4 h-4" />
+              <span>Prévia da Simulação Dry-Run ({dryRunResult.executionId})</span>
+            </div>
+            <span className="text-[11px] font-mono text-zinc-400">
+              Zero escrita · IA={dryRunResult.aiCallsCount ?? 0} · {dryRunResult.sqlQueriesCount} SELECTs ·{' '}
+              {dryRunResult.comparisonsExecuted ?? 0} comparações ({dryRunResult.comparisonsAvoided ?? 0} evitadas)
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+            <div className="p-2.5 rounded-xl bg-zinc-950/70 border border-zinc-800">
+              <div className="text-[10px] font-mono text-zinc-400">COLETADAS / DEDUP</div>
+              <div className="text-sm font-bold text-white tabular-nums">
+                {dryRunResult.articlesFetched} / {dryRunResult.deduplicatedCount}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-zinc-950/70 border border-zinc-800">
+              <div className="text-[10px] font-mono text-zinc-400">CRIARIA EVENTOS</div>
+              <div className="text-sm font-bold text-emerald-300 tabular-nums">
+                {dryRunResult.dryRunPreview?.wouldCreateEvents ?? dryRunResult.eventsCreated}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-zinc-950/70 border border-zinc-800">
+              <div className="text-[10px] font-mono text-zinc-400">ATUALIZARIA / INALT.</div>
+              <div className="text-sm font-bold text-sky-300 tabular-nums">
+                {dryRunResult.dryRunPreview?.wouldUpdateEvents ?? dryRunResult.eventsUpdated} /{' '}
+                {dryRunResult.dryRunPreview?.wouldKeepUnchanged ?? dryRunResult.eventsUnchanged}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-zinc-950/70 border border-zinc-800">
+              <div className="text-[10px] font-mono text-zinc-400">VÍNCULOS ENTIDADES</div>
+              <div className="text-sm font-bold text-white tabular-nums">
+                {dryRunResult.dryRunPreview?.wouldLinkEntities ?? dryRunResult.entityLinksCreated}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-zinc-950/70 border border-zinc-800">
+              <div className="text-[10px] font-mono text-zinc-400">FILA AMBÍGUA</div>
+              <div className="text-sm font-bold text-amber-300 tabular-nums">
+                {dryRunResult.dryRunPreview?.wouldQueueAmbiguous ?? dryRunResult.ambiguousQueued}
+              </div>
+            </div>
+          </div>
+          {dryRunResult.dryRunPreview && dryRunResult.dryRunPreview.decisions.length > 0 && (
+            <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+              {dryRunResult.dryRunPreview.decisions.slice(0, 8).map((d) => (
+                <div
+                  key={d.clusterKey}
+                  className="text-xs p-2 rounded-lg bg-zinc-950/70 border border-zinc-800/80 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="text-zinc-200 truncate max-w-md">{d.title}</span>
+                  <span className="text-[11px] font-mono text-zinc-400">
+                    {d.action} · {d.editorialState} · {d.articlesCount} art(s) · conf{' '}
+                    {(d.confidenceScore * 100).toFixed(0)}%
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {snapshot && (
         <>
-          {/* Métricas de Qualidade Editorial */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+          {/* Distinção Histórica vs Execuções V2.6+ */}
+          <div className="p-3.5 rounded-xl bg-[#0e1320] border border-[#182136] flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-zinc-300">
+              <Database className="w-4 h-4 text-sky-400 shrink-0" />
+              <span>
+                <strong className="text-white">Escopo Histórico:</strong> {snapshot.catalogTotals.totalEvents} eventos e{' '}
+                {snapshot.catalogTotals.totalArticles} matérias acumuladas no catálogo ·{' '}
+                <strong className="text-emerald-300">Telemetria V2.6+ (24h):</strong>{' '}
+                {snapshot.runsSummary24h.runs24h} execuções canônicas registradas
+              </span>
+            </div>
+            {snapshot.benchmarkSummary && (
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-mono text-emerald-300 bg-emerald-950/40 border border-emerald-800/50 px-2.5 py-1 rounded-lg">
+                <Award className="w-3.5 h-3.5" />
+                <span>
+                  Benchmark {snapshot.benchmarkSummary.datasetVersion} ({snapshot.benchmarkSummary.totalPairs} pares): F1{' '}
+                  {snapshot.benchmarkSummary.f1Pct}% · Precision {snapshot.benchmarkSummary.precisionPct}% · False Merge{' '}
+                  {snapshot.benchmarkSummary.falseMergeRatePct}%
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Métricas de Qualidade Editorial e Convergência */}
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
             <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
-              <div className="text-[11px] font-mono uppercase text-zinc-400">Acontecimentos (24h / Total)</div>
+              <div className="text-[11px] font-mono uppercase text-zinc-400">Eventos (24h / Histórico)</div>
               <div className="text-xl font-bold text-white tabular-nums">
                 {snapshot.catalogTotals.eventsLast24h} / {snapshot.catalogTotals.totalEvents}
               </div>
@@ -140,12 +273,24 @@ export const AdminIntelligencePanel: React.FC = () => {
             </div>
 
             <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
-              <div className="text-[11px] font-mono uppercase text-zinc-400">Média de Fontes / Evento</div>
+              <div className="text-[11px] font-mono uppercase text-zinc-400">Convergência Multi-Fonte</div>
               <div className="text-xl font-bold text-white tabular-nums">
-                {snapshot.catalogTotals.avgSourcesPerEvent}
+                {snapshot.catalogTotals.avgSourcesPerEvent} <span className="text-xs font-normal text-zinc-400">média</span>
               </div>
               <div className="text-[11px] text-zinc-500">
-                Eventos sem fonte: {snapshot.catalogTotals.zeroSourceEvents}
+                {snapshot.catalogTotals.multiSourceEvents ?? 0} multi-fonte ({multiSourcePct}%) · 0-fonte:{' '}
+                {snapshot.catalogTotals.zeroSourceEvents}
+              </div>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
+              <div className="text-[11px] font-mono uppercase text-zinc-400">Cobertura de Entidades</div>
+              <div className="text-xl font-bold text-sky-300 tabular-nums">
+                {snapshot.catalogTotals.entityLinkCoveragePct ?? 0}%
+              </div>
+              <div className="text-[11px] text-zinc-500">
+                {snapshot.catalogTotals.totalEntityLinks} vínculos ·{' '}
+                {snapshot.catalogTotals.eventsWithoutEntityLinks ?? 0} sem entidade
               </div>
             </div>
 
@@ -155,38 +300,44 @@ export const AdminIntelligencePanel: React.FC = () => {
                 {snapshot.runsSummary24h.duplicatesRemoved24h}
               </div>
               <div className="text-[11px] text-zinc-500">
-                {snapshot.runsSummary24h.runs24h} execuções · média {snapshot.runsSummary24h.avgDurationMs24h}ms
+                {snapshot.runsSummary24h.runs24h} exec. · {snapshot.runsSummary24h.avgSqlQueries24h ?? 0} SQL ·{' '}
+                {snapshot.runsSummary24h.avgDurationMs24h}ms
               </div>
             </div>
 
             <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
-              <div className="text-[11px] font-mono uppercase text-zinc-400">Fila Ambígua Pendente</div>
+              <div className="text-[11px] font-mono uppercase text-zinc-400">Fila Ambígua & IA (24h)</div>
               <div className="text-xl font-bold text-amber-300 tabular-nums">
                 {snapshot.catalogTotals.pendingReviews}
               </div>
               <div className="text-[11px] text-zinc-500">
-                IA 24h: {snapshot.runsSummary24h.aiCalls24h} chamadas ({snapshot.runsSummary24h.aiFailures24h} fallbacks)
+                IA 24h: {snapshot.runsSummary24h.aiCalls24h} calls ({snapshot.runsSummary24h.aiFailures24h} fallbacks)
               </div>
             </div>
           </div>
 
-          {/* Provedores Configurados (somente status booleano, zero segredos) */}
-          <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] flex flex-wrap items-center gap-3 text-xs">
-            <span className="font-mono uppercase text-[11px] text-zinc-400 mr-1">Sinais Server-Side:</span>
-            <span className={snapshot.environment.nvidiaConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
-              NVIDIA NIM: {snapshot.environment.nvidiaConfigured ? 'Configurada' : 'Inativa (Fallback Determinístico)'}
-            </span>
-            <span className="text-zinc-700">·</span>
-            <span className={snapshot.environment.gnewsConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
-              GNews: {snapshot.environment.gnewsConfigured ? 'Ativo' : 'Off'}
-            </span>
-            <span className="text-zinc-700">·</span>
-            <span className={snapshot.environment.newsapiConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
-              NewsAPI: {snapshot.environment.newsapiConfigured ? 'Ativo' : 'Off'}
-            </span>
-            <span className="text-zinc-700">·</span>
-            <span className={snapshot.environment.worldNewsConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
-              WorldNews: {snapshot.environment.worldNewsConfigured ? 'Ativo' : 'Off'}
+          {/* Provedores Configurados & Uso 24h (zero segredos) */}
+          <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-mono uppercase text-[11px] text-zinc-400 mr-1">Sinais Server-Side:</span>
+              <span className={snapshot.environment.nvidiaConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
+                NVIDIA NIM: {snapshot.environment.nvidiaConfigured ? 'Configurada' : 'Inativa (Fallback Determinístico)'}
+              </span>
+              <span className="text-zinc-700">·</span>
+              <span className={snapshot.environment.gnewsConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
+                GNews: {snapshot.environment.gnewsConfigured ? 'Ativo' : 'Off'} ({snapshot.providerUsage24h?.gnews ?? 0}/24h)
+              </span>
+              <span className="text-zinc-700">·</span>
+              <span className={snapshot.environment.newsapiConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
+                NewsAPI: {snapshot.environment.newsapiConfigured ? 'Ativo' : 'Off'} ({snapshot.providerUsage24h?.newsapi ?? 0}/24h)
+              </span>
+              <span className="text-zinc-700">·</span>
+              <span className={snapshot.environment.worldNewsConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
+                WorldNews: {snapshot.environment.worldNewsConfigured ? 'Ativo' : 'Off'} ({snapshot.providerUsage24h?.worldnews ?? 0}/24h)
+              </span>
+            </div>
+            <span className="text-[11px] font-mono text-zinc-500">
+              Falha 24h: {snapshot.runsSummary24h.failureRate24h}%
             </span>
           </div>
 
@@ -288,10 +439,10 @@ export const AdminIntelligencePanel: React.FC = () => {
           <div className="p-5 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-white">
               <Clock className="w-4 h-4 text-zinc-400" />
-              <span>Execuções Recentes do Motor de Ingestão</span>
+              <span>Execuções Recentes do Motor de Ingestão (V2.6+)</span>
             </div>
             {snapshot.recentRuns.length === 0 ? (
-              <p className="text-xs text-zinc-500">Nenhuma execução registrada no histórico recente.</p>
+              <p className="text-xs text-zinc-500">Nenhuma execução V2.6+ registrada no histórico recente.</p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -301,6 +452,7 @@ export const AdminIntelligencePanel: React.FC = () => {
                       <th className="py-2 pr-3">Recebidas / Válidas</th>
                       <th className="py-2 pr-3">Duplicatas</th>
                       <th className="py-2 pr-3">Eventos (Novos/Atu/Igual)</th>
+                      <th className="py-2 pr-3">Entidades</th>
                       <th className="py-2 pr-3">SQL / Duração</th>
                     </tr>
                   </thead>
@@ -315,6 +467,7 @@ export const AdminIntelligencePanel: React.FC = () => {
                         <td className="py-2 pr-3">
                           {run.eventsCreated} / {run.eventsUpdated} / {run.eventsUnchanged}
                         </td>
+                        <td className="py-2 pr-3 text-sky-300">{run.entityLinksCreated}</td>
                         <td className="py-2 pr-3 text-zinc-400">
                           {run.sqlQueriesCount} queries · {run.durationMs}ms
                         </td>

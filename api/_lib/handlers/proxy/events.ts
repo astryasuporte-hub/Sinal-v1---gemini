@@ -349,6 +349,7 @@ export default async function handler(req: any, res: any) {
     try {
       let keywords = ['brasil', 'economia', 'tecnologia'];
       let enableAiEnrichment: boolean | undefined;
+      let dryRun = urlObj.searchParams.get('dryRun') === 'true';
 
       if (req.method === 'POST') {
         const body = await readJsonBody(req).catch(() => ({}));
@@ -358,14 +359,18 @@ export default async function handler(req: any, res: any) {
         if (typeof body?.enableAiEnrichment === 'boolean') {
           enableAiEnrichment = body.enableAiEnrichment;
         }
+        if (typeof body?.dryRun === 'boolean') {
+          dryRun = body.dryRun;
+        }
       }
 
-      const result = await runServerSideIngestion({ keywords, enableAiEnrichment });
+      const result = await runServerSideIngestion({ keywords, enableAiEnrichment, dryRun });
 
       return sendJson(res, 200, {
         success: result.success,
         ingestion: {
           executionId: result.executionId,
+          dryRun: Boolean(result.dryRun),
           articlesFetched: result.articlesFetched,
           deduplicatedCount: result.deduplicatedCount,
           articlesPersisted: result.articlesPersisted,
@@ -374,10 +379,15 @@ export default async function handler(req: any, res: any) {
           eventsUnchanged: result.eventsUnchanged ?? 0,
           duplicatesRemoved: result.duplicatesRemoved ?? 0,
           ambiguousQueued: result.ambiguousQueued ?? 0,
+          entityLinksCreated: result.entityLinksCreated ?? 0,
           sourcesUpserted: result.sourcesUpserted,
           sqlQueriesCount: result.sqlQueriesCount ?? 0,
+          comparisonsExecuted: result.comparisonsExecuted ?? 0,
+          comparisonsAvoided: result.comparisonsAvoided ?? 0,
+          clusteringDurationMs: result.clusteringDurationMs ?? 0,
           durationMs: result.durationMs,
           providers: result.providers,
+          dryRunPreview: result.dryRunPreview,
           error: result.error
         },
         authType,

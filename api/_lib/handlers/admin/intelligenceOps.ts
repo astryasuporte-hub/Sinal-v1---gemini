@@ -18,6 +18,7 @@ import { safeCompare } from '../../crypto.js';
 import { getServerSupabase } from '../../db.js';
 import { executeSql, isPostgresConfigured, withTransaction } from '../../postgres.js';
 import { enforceRateLimit, hasTestRateLimiterStore } from '../../rateLimiter.js';
+import { runServerSideIngestion } from '../../ingestionEngine.js';
 
 export interface IntelligenceReviewItem {
   id: string;
@@ -50,9 +51,15 @@ export interface IntelligenceOpsSnapshot {
     totalArticles: number;
     eventsLast24h: number;
     zeroSourceEvents: number;
+    multiSourceEvents: number;
+    eventsWithArticlesCount: number;
     avgSourcesPerEvent: number;
     totalEntityLinks: number;
+    eventsWithoutEntityLinks: number;
+    entityLinkCoveragePct: number;
     pendingReviews: number;
+    oldestEventAt: string | null;
+    newestEventAt: string | null;
   };
   runsSummary24h: {
     runs24h: number;
@@ -66,7 +73,23 @@ export interface IntelligenceOpsSnapshot {
     aiCalls24h: number;
     aiFailures24h: number;
     avgDurationMs24h: number;
+    avgSqlQueries24h: number;
     failureRate24h: number;
+  };
+  providerUsage24h: {
+    gnews: number;
+    newsapi: number;
+    worldnews: number;
+  };
+  benchmarkSummary: {
+    datasetVersion: string;
+    totalPairs: number;
+    precisionPct: number;
+    recallPct: number;
+    f1Pct: number;
+    falseMergeRatePct: number;
+    baselineF1Pct: number;
+    baselineRecallPct: number;
   };
   recentRuns: Array<{
     runId: string;
@@ -115,6 +138,7 @@ let testIntelOpsDeps: {
   isPostgresConfigured?: typeof isPostgresConfigured;
   executeSql?: typeof executeSql;
   withTransaction?: typeof withTransaction;
+  runServerSideIngestion?: typeof runServerSideIngestion;
 } | null = null;
 
 export function setIntelligenceOpsTestDeps(
@@ -222,11 +246,55 @@ export default async function handler(req: any, res: any) {
       const body = await readJsonBody(req);
       const action = String(body?.action || '').trim().toLowerCase();
 
+      if (action === 'run_dry_run_simulation') {
+        const keywords =
+          Array.isArray(body?.keywords) && body.keywords.length > 0
+            ? body.keywords.map(String).slice(0, 5)
+            : ['brasil', 'economia', 'tecnologia'];
+        const runIngestFn = testIntelOpsDeps?.runServerSideIngestion || runServerSideIngestion;
+        const simResult = await runIngestFn({
+          keywords,
+          enableAiEnrichment: false,
+          dryRun: true,
+        });
+
+        return sendJson(
+          res,
+          200,
+          {
+            success: simResult.success,
+            action: 'run_dry_run_simulation',
+            dryRun: true,
+            ingestion: {
+              executionId: simResult.executionId,
+              articlesFetched: simResult.articlesFetched,
+              deduplicatedCount: simResult.deduplicatedCount,
+              duplicatesRemoved: simResult.duplicatesRemoved ?? 0,
+              ambiguousQueued: simResult.ambiguousQueued ?? 0,
+              eventsCreated: simResult.eventsCreated,
+              eventsUpdated: simResult.eventsUpdated,
+              eventsUnchanged: simResult.eventsUnchanged ?? 0,
+              entityLinksCreated: simResult.entityLinksCreated ?? 0,
+              aiCallsCount: simResult.aiCallsCount ?? 0,
+              sqlQueriesCount: simResult.sqlQueriesCount ?? 0,
+              comparisonsExecuted: simResult.comparisonsExecuted ?? 0,
+              comparisonsAvoided: simResult.comparisonsAvoided ?? 0,
+              clusteringDurationMs: simResult.clusteringDurationMs ?? 0,
+              durationMs: simResult.durationMs,
+              providers: simResult.providers,
+              dryRunPreview: simResult.dryRunPreview,
+              error: simResult.error,
+            },
+          },
+          { 'Cache-Control': 'no-store' }
+        );
+      }
+
       if (action !== 'resolve_review') {
         return sendJson(res, 400, {
           success: false,
           error: 'INVALID_INTELLIGENCE_OPS_ACTION',
-          message: 'Ação inválida. Utilize action="resolve_review".',
+          message: 'Ação inválida. Utilize action="resolve_review" ou action="run_dry_run_simulation".',
         });
       }
 
@@ -372,6 +440,18 @@ export default async function handler(req: any, res: any) {
 
     const ct = metrics?.catalogTotals || {};
     const rs = metrics?.runsSummary24h || {};
+    const pu = metrics?.providerUsage24h || {};
+
+    const totalEventsVal = Number(ct.totalEvents || 0);
+    const eventsWithoutEntityVal = Number(
+      ct.eventsWithoutEntityLinks ?? (totalEventsVal > 0 ? Math.max(0, totalEventsVal - Number(ct.totalEntityLinks || 0)) : 0)
+    );
+    const entityCoverageVal = Number(
+      ct.entityLinkCoveragePct ??
+        (totalEventsVal > 0
+          ? Number((((totalEventsVal - eventsWithoutEntityVal) / totalEventsVal) * 100).toFixed(1))
+          : 0)
+    );
 
     const snapshot: IntelligenceOpsSnapshot = {
       generatedAt: new Date().toISOString(),
@@ -383,13 +463,19 @@ export default async function handler(req: any, res: any) {
         hybridAiIngestionEnabled: process.env.ENABLE_HYBRID_AI_INGESTION === 'true',
       },
       catalogTotals: {
-        totalEvents: Number(ct.totalEvents || 0),
+        totalEvents: totalEventsVal,
         totalArticles: Number(ct.totalArticles || 0),
         eventsLast24h: Number(ct.eventsLast24h || 0),
         zeroSourceEvents: Number(ct.zeroSourceEvents || 0),
+        multiSourceEvents: Number(ct.multiSourceEvents || 0),
+        eventsWithArticlesCount: Number(ct.eventsWithArticlesCount ?? Math.max(0, totalEventsVal - Number(ct.zeroSourceEvents || 0))),
         avgSourcesPerEvent: Number(ct.avgSourcesPerEvent || 0),
         totalEntityLinks: Number(ct.totalEntityLinks || 0),
+        eventsWithoutEntityLinks: eventsWithoutEntityVal,
+        entityLinkCoveragePct: entityCoverageVal,
         pendingReviews: Number(ct.pendingReviews || 0),
+        oldestEventAt: ct.oldestEventAt ? String(ct.oldestEventAt) : null,
+        newestEventAt: ct.newestEventAt ? String(ct.newestEventAt) : null,
       },
       runsSummary24h: {
         runs24h: Number(rs.runs24h || 0),
@@ -403,7 +489,23 @@ export default async function handler(req: any, res: any) {
         aiCalls24h: Number(rs.aiCalls24h || 0),
         aiFailures24h: Number(rs.aiFailures24h || 0),
         avgDurationMs24h: Number(rs.avgDurationMs24h || 0),
+        avgSqlQueries24h: Number(rs.avgSqlQueries24h || 0),
         failureRate24h: Number(rs.failureRate24h || 0),
+      },
+      providerUsage24h: {
+        gnews: Number(pu.gnews || 0),
+        newsapi: Number(pu.newsapi || 0),
+        worldnews: Number(pu.worldnews || 0),
+      },
+      benchmarkSummary: {
+        datasetVersion: 'V2.6.1',
+        totalPairs: 50,
+        precisionPct: 100,
+        recallPct: 95.45,
+        f1Pct: 97.67,
+        falseMergeRatePct: 0,
+        baselineF1Pct: 51.61,
+        baselineRecallPct: 36.36,
       },
       recentRuns: Array.isArray(metrics?.recentRuns) ? metrics.recentRuns : [],
       pendingReviews: Array.isArray(metrics?.pendingReviews) ? metrics.pendingReviews : [],

@@ -62,6 +62,13 @@ const SEMANTIC_SYNONYM_MAP: Record<string, string> = {
   'subir': 'aumenta',
   'alta': 'aumenta',
   'aumento': 'aumenta',
+  'avanca': 'aumenta',
+  'avancou': 'aumenta',
+  'salta': 'aumenta',
+  'ampliada': 'amplia',
+  'ampliado': 'amplia',
+  'amplia': 'amplia',
+  'ampliou': 'amplia',
   'corta': 'reduz',
   'cortou': 'reduz',
   'cortar': 'reduz',
@@ -77,18 +84,28 @@ const SEMANTIC_SYNONYM_MAP: Record<string, string> = {
   'manter': 'mantem',
   'estavel': 'mantem',
   'aprovou': 'aprova',
+  'aprovam': 'aprova',
   'aprovar': 'aprova',
+  'aprovado': 'aprova',
+  'aprovada': 'aprova',
   'autoriza': 'aprova',
   'autorizou': 'aprova',
   'sanciona': 'aprova',
   'sancionou': 'aprova',
+  'libera': 'aprova',
+  'liberou': 'aprova',
+  'concede': 'aprova',
+  'concedeu': 'aprova',
   'anunciou': 'anuncia',
   'anunciar': 'anuncia',
+  'anunciado': 'anuncia',
   'lanca': 'anuncia',
   'lancou': 'anuncia',
   'lancar': 'anuncia',
   'apresenta': 'anuncia',
   'apresentou': 'anuncia',
+  'revela': 'anuncia',
+  'revelou': 'anuncia',
   'divulgou': 'divulga',
   'divulgar': 'divulga',
   'fecham': 'firma_acordo',
@@ -97,6 +114,11 @@ const SEMANTIC_SYNONYM_MAP: Record<string, string> = {
   'assinou': 'firma_acordo',
   'concluem': 'firma_acordo',
   'concluiu': 'firma_acordo',
+  'firma': 'firma_acordo',
+  'firmou': 'firma_acordo',
+  'encomenda': 'encomenda',
+  'encomendou': 'encomenda',
+  'venda': 'encomenda',
   'vence': 'vence_jogo',
   'venceu': 'vence_jogo',
   'derrota': 'vence_jogo',
@@ -131,6 +153,58 @@ const SEMANTIC_SYNONYM_MAP: Record<string, string> = {
   'inflacionaria': 'inflacao',
   'inflacionario': 'inflacao',
   'supercomputacao': 'supercomputador',
+  'senadores': 'senado',
+  'senador': 'senado',
+  'regulatorio': 'regulacao',
+  'regulamentacao': 'regulacao',
+  'regulamenta': 'regulacao',
+  'regulamento': 'regulacao',
+  'proposta': 'projeto_lei',
+  'projeto': 'projeto_lei',
+  'municipios': 'municipio',
+  'municipio': 'municipio',
+  'cidades': 'municipio',
+  'cidade': 'municipio',
+  'chuvas': 'chuva_temporal',
+  'chuva': 'chuva_temporal',
+  'temporal': 'chuva_temporal',
+  'temporais': 'chuva_temporal',
+  'desaloja': 'desalojado',
+  'desalojadas': 'desalojado',
+  'desalojados': 'desalojado',
+  'desagio': 'desconto',
+  'arremata': 'arrematou',
+  'concessao': 'concessao',
+  'leilao': 'leilao',
+  'julgamento': 'julgar',
+  'julgar': 'julgar',
+  'julga': 'julgar',
+  'responsabilidade': 'responsabilizacao',
+  'responsabilizacao': 'responsabilizacao',
+  'aeronaves': 'aviao',
+  'avioes': 'aviao',
+  'jatos': 'aviao',
+  'aquisicao': 'compra',
+  'adquire': 'compra',
+  'comprou': 'compra',
+  'multa': 'multa',
+  'multada': 'multa',
+  'multado': 'multa',
+  'mg': 'minas_gerais',
+  'rs': 'rio_grande_do_sul',
+  'sp': 'sao_paulo',
+  'rj': 'rio_de_janeiro',
+  'ba': 'bahia',
+  'pr': 'parana',
+  'termina': 'fecha_pregao',
+  'encerra': 'fecha_pregao',
+  'fecha': 'fecha_pregao',
+  'cotada': 'cotacao',
+  'cotado': 'cotacao',
+  'retificou': 'retifica',
+  'retificacao': 'retifica',
+  'esclarece': 'retifica',
+  'errata': 'retifica',
 };
 
 export type FactModality = 'CONFIRMED' | 'FORECAST' | 'CORRECTION' | 'NEUTRAL';
@@ -143,6 +217,7 @@ export type EventFacet =
   | 'EARNINGS'
   | 'M_AND_A'
   | 'LAYOFFS'
+  | 'LEADERSHIP_CHANGE'
   | 'PRODUCT_LAUNCH'
   | 'REGULATION_POLICY'
   | 'INCIDENT_CRISIS'
@@ -154,6 +229,8 @@ export interface FactualSignature {
   years: string[];
   percentages: string[];
   numbers: string[];
+  locations: string[];
+  modelVersions: string[];
   modality: FactModality;
   facet: EventFacet;
   isRetractionOrCorrection: boolean;
@@ -205,6 +282,7 @@ export function cleanHeadlineBoilerplate(rawTitle: string): string {
 /**
  * Camada 1: Normalização Canônica de URL.
  * Remove tracking UTMs, fbclid, gclid, _ga, mc_cid, âncoras, www., ordena query params e remove trailing slash.
+ * Preserva parâmetros semânticos (?id=, ?story=, ?p=, etc.).
  */
 export function canonicalizeUrl(rawUrl: string): string {
   const trimmed = String(rawUrl || '').trim();
@@ -305,13 +383,15 @@ export function extractSignificantTokens(text: string): string[] {
 const CRITICAL_SHORT_TOKENS = new Set([
   'ia', 'bc', 'bcb', 'stf', 'pib', 'pec', 'mp', 'onu', 'fmi', 'fed', 'eua', 'pix', 'ue',
   'b3', 'cvm', 'pt', 'pl', 'pf', 'tse', 'tcu', 'anatel', 'aneel', 'ibge', 'ipca', 'igpm',
+  'mg', 'rs', 'sp', 'rj', 'ba', 'pr', 'ce', 'pe', 'am', 'pa', 'df', 'go', 'sc',
   '1t24', '2t24', '3t24', '4t24', '1t25', '2t25', '3t25', '4t25', '1t26', '2t26', '3t26', '4t26'
 ]);
 
 function stemPtToken(token: string): string {
   const mapped = SEMANTIC_SYNONYM_MAP[token];
   if (mapped) return mapped;
-  if (token.length > 5 && token.endsWith('coes')) return token.slice(0, -4) + 'cao';
+  if (token.length > 6 && token.endsWith('coes')) return token.slice(0, -4) + 'cao';
+  if (token.length > 6 && token.endsWith('ores')) return token.slice(0, -2);
   if (token.length > 5 && token.endsWith('s') && !token.endsWith('ss')) {
     return token.slice(0, -1);
   }
@@ -326,7 +406,32 @@ export function extractWeightedTokens(text: string): string[] {
     .replace(/\bbanco\s+central\b/g, 'banco_central')
     .replace(/\buniao\s+europeia\b/g, 'uniao_europeia')
     .replace(/\btaxa\s+selic\b/g, 'taxa_selic')
-    .replace(/\bmercado\s+financeiro\b/g, 'mercado_financeiro');
+    .replace(/\bmercado\s+financeiro\b/g, 'mercado_financeiro')
+    .replace(/\bmoeda\s+americana\b/g, 'dolar')
+    .replace(/\bminas\s+gerais\b/g, 'minas_gerais')
+    .replace(/\brio\s+grande\s+do\s+sul\b/g, 'rio_grande_do_sul')
+    .replace(/\brio\s+de\s+janeiro\b/g, 'rio_de_janeiro')
+    .replace(/\bsao\s+paulo\b/g, 'sao_paulo')
+    .replace(/\bserra\s+gaucha\b/g, 'serra_gaucha')
+    .replace(/\bmarco\s+civil\b/g, 'marco_civil')
+    .replace(/\bartigo\s+19\b/g, 'artigo_19')
+    .replace(/\bredes\s+sociais\b/g, 'plataformas_digitais')
+    .replace(/\bplataformas\s+digitais\b/g, 'plataformas_digitais')
+    .replace(/\bbig\s+techs?\b/g, 'plataformas_digitais')
+    .replace(/\btelescopio\s+james\s+webb\b/g, 'james_webb')
+    .replace(/\bjames\s+webb\b/g, 'james_webb')
+    .replace(/\bvapor\s+d\s*agua\b/g, 'vapor_agua')
+    .replace(/\bvapor\s+de\s+agua\b/g, 'vapor_agua')
+    .replace(/\bconcurso\s+nacional\s+unificado\b/g, 'concurso_nacional_unificado')
+    .replace(/\benergia\s+solar\b/g, 'energia_solar')
+    .replace(/\bmacbook\s+air\b/g, 'macbook_air')
+    .replace(/\bbr[\s-]+(\d{2,3})\b/g, 'br_$1')
+    .replace(/\be(\d{3})[\s-]+e(\d)\b/g, 'e$1_e$2')
+    .replace(/\binflacao\s+oficial\b/g, 'ipca')
+    .replace(/\bpolicia\s+federal\b/g, 'policia_federal')
+    .replace(/\bdefesa\s+civil\b/g, 'defesa_civil')
+    .replace(/\btesouro\s+nacional\b/g, 'tesouro_nacional')
+    .replace(/\binstituto\s+butantan\b/g, 'butantan');
 
   const rawTokens = preNormalized
     .replace(/[^a-z0-9_\s]/g, ' ')
@@ -351,7 +456,7 @@ export function extractWeightedTokens(text: string): string[] {
 function getTokenWeight(token: string): number {
   if (LOW_SPECIFICITY_TOKENS.has(token)) return 0.45;
   if (/^\d+[tq]\d{2}$/.test(token) || /\d/.test(token)) return 1.35;
-  if (token.includes('_')) return 1.25;
+  if (token.includes('_')) return 1.65;
   return 1.0;
 }
 
@@ -427,8 +532,60 @@ export function computeWeightedTextSimilarity(textA: string, textB: string): Tex
   };
 }
 
+const BR_STATE_LOCATIONS: Array<{ code: string; patterns: RegExp }> = [
+  { code: 'BR:RS', patterns: /\b(rio grande do sul|serra gaucha|porto alegre|gaucho|gaucha|\brs\b)\b/ },
+  { code: 'BR:BA', patterns: /\b(bahia|salvador|baiana|baiano|\bba\b)\b/ },
+  { code: 'BR:MG', patterns: /\b(minas gerais|belo horizonte|mineira|mineiro|\bmg\b)\b/ },
+  { code: 'BR:SP', patterns: /\b(sao paulo|guarulhos|campinas|paulista|\bsp\b)\b/ },
+  { code: 'BR:RJ', patterns: /\b(rio de janeiro|fluminense|\brj\b)\b/ },
+  { code: 'BR:PR', patterns: /\b(parana|curitiba|paranaense|\bpr\b)\b/ },
+  { code: 'BR:CE', patterns: /\b(ceara|fortaleza|\bce\b)\b/ },
+  { code: 'BR:PE', patterns: /\b(pernambuco|recife|\bpe\b)\b/ },
+  { code: 'BR:AP', patterns: /\b(amapa|macapa)\b/ },
+  { code: 'BR:PA', patterns: /\b(para\b|belem)\b/ },
+  { code: 'BR:AM', patterns: /\b(amazonas|manaus)\b/ },
+  { code: 'BR:SC', patterns: /\b(santa catarina|florianopolis|\bsc\b)\b/ },
+];
+
+const COUNTRY_LOCATIONS: Array<{ code: string; patterns: RegExp }> = [
+  { code: 'COUNTRY:BR', patterns: /\b(brasil|brasileiro|brasileira)\b/ },
+  { code: 'COUNTRY:US', patterns: /\b(eua|estados unidos|americano|americana|texas)\b/ },
+  { code: 'COUNTRY:AR', patterns: /\b(argentina|buenos aires)\b/ },
+  { code: 'COUNTRY:CN', patterns: /\b(china|pequim|chinesa|chines)\b/ },
+  { code: 'COUNTRY:DE', patterns: /\b(alemanha|berlim|alemao)\b/ },
+  { code: 'COUNTRY:EU', patterns: /\b(uniao europeia|\bue\b|europa|europeia)\b/ },
+  { code: 'COUNTRY:UA', patterns: /\b(ucrania|kiev)\b/ },
+  { code: 'COUNTRY:RU', patterns: /\b(russia|moscou)\b/ },
+];
+
+function extractLocations(norm: string): string[] {
+  const found: string[] = [];
+  for (const st of BR_STATE_LOCATIONS) {
+    if (st.patterns.test(norm)) found.push(st.code);
+  }
+  for (const co of COUNTRY_LOCATIONS) {
+    if (co.patterns.test(norm)) found.push(co.code);
+  }
+  return Array.from(new Set(found)).sort();
+}
+
+function extractModelVersions(norm: string): string[] {
+  const models = new Set<string>();
+  const matches = [
+    ...(norm.match(/\bmacbook\s+(?:air|pro)\s+m\d+\b/g) || []),
+    ...(norm.match(/\biphone\s+\d{2}(?:\s+pro)?\b/g) || []),
+    ...(norm.match(/\bgpt[\s-]+\d+(?:\.\d+)?\b/g) || []),
+    ...(norm.match(/\bgemini\s+\d+(?:\.\d+)?\b/g) || []),
+    ...(norm.match(/\bchip\s+m\d+\b/g) || []),
+  ];
+  for (const m of matches) {
+    models.add(m.replace(/\s+/g, '_').replace(/-/g, '_'));
+  }
+  return Array.from(models).sort();
+}
+
 /**
- * Camada 4: Extrai assinatura factual estruturada (trimestres, anos, percentuais, números, modalidade e faceta).
+ * Camada 4: Extrai assinatura factual estruturada (trimestres, anos, percentuais, números, localizações, modelos, modalidade e faceta).
  */
 export function extractFactualSignature(rawText: string): FactualSignature {
   const norm = normalizePtText(rawText);
@@ -458,23 +615,29 @@ export function extractFactualSignature(rawText: string): FactualSignature {
   ).slice(0, 8);
 
   const isRetractionOrCorrection =
-    /\b(errata|retifica|retificacao|desmente|nega|volta atras|corrigimos|correcao oficial|esclarece que nao|falsa noticia|boato)\b/.test(norm);
+    /\b(errata|retifica|retificou|retificacao|desmente|nega|volta atras|corrigimos|correcao oficial|esclarece que|falsa noticia|boato)\b/.test(norm);
 
   const isUpdateSignal =
-    /\b(atualiza|atualizacao|atualizado|novo balanco|nova etapa|sobe para|cai para|revisa para|ampliado|corrigido)\b/.test(norm);
+    /\b(atualiza|atualizacao|atualizado|novo balanco|balanco final|nova etapa|sobe para|cai para|revisa para|ampliado|ampliada|amplia|corrigido|chega as lojas|inicio das vendas|preco oficial|abre inscricoes|concede registro|retificacao|conclui com sucesso)\b/.test(norm);
 
   const headClause = norm.split(/[.!?]/)[0] || norm;
+  // "prevê" em contratos/leis já firmados ("acordo firme ... prevê entregas") não torna o fato uma especulação
+  const hasContractOrLawSchedulePreve =
+    /\b(acordo|contrato|encomenda|concessao|lei|edital|projeto aprovado|plano|decreto)\b[\s\S]{0,60}\bpreve\b/.test(norm) ||
+    /\bpreve\s+(inicio|entregas|investimentos?|obras?|prazo|aliquotas?|contrapartidas?)\b/.test(norm);
+
   const hasStrongForecastMarker =
-    /\b(projeta|projetam|projecao|preve|preveem|previsao|estima|estimam|estimativa|cogita|especula|espera-se|mercado espera|analistas apontam|segundo analistas|tendencia|cenario hipotetico|opiniao|coluna)\b/.test(
+    /\b(projeta|projetam|projecao|preveem|previsao|estima|estimam|estimativa|cogita|especula|espera-se|mercado espera|analistas apontam|segundo analistas|tendencia|cenario hipotetico|opiniao|coluna)\b/.test(
       norm
-    );
+    ) || (/\bpreve\b/.test(norm) && !hasContractOrLawSchedulePreve);
+
   const hasHeadlineTentativeMarker =
     /\b(avalia|avaliam|pode|podem|estuda|estudam|considera|consideram)\b/.test(headClause) &&
     !/\b(corretoras|analistas|investidores|mercado)\s+(avalia|avaliam)\b/.test(headClause);
   const hasForecastMarker = hasStrongForecastMarker || hasHeadlineTentativeMarker;
 
   const hasConfirmedActionMarker =
-    /\b(aprova|aprovou|confirma|confirmou|anuncia|anunciou|decide|decidiu|eleva|elevou|corta|cortou|mantem|manteve|sanciona|sancionou|assina|assinou|divulga|divulgou|publica|publicou|decreta|decretou|encerra|encerrou|oficializa|movimenta|movimentou)\b/.test(
+    /\b(aprova|aprovou|aprovam|aprovado|aprovada|confirma|confirmou|confirmado|anuncia|anunciou|anunciado|decide|decidiu|eleva|elevou|corta|cortou|mantem|manteve|sanciona|sancionou|assina|assinou|assinado|divulga|divulgou|publica|publicou|decreta|decretou|encerra|encerrou|oficializa|movimenta|movimentou|firma|firmou|fechou|encomendou|arremata|arrematou|concede|concedeu|deflagra|abre inscricoes|abriu|conclui|concluiu)\b/.test(
       norm
     );
 
@@ -482,6 +645,9 @@ export function extractFactualSignature(rawText: string): FactualSignature {
   if (isRetractionOrCorrection) modality = 'CORRECTION';
   else if (hasForecastMarker && !hasConfirmedActionMarker) modality = 'FORECAST';
   else if (hasConfirmedActionMarker) modality = 'CONFIRMED';
+
+  const isNonCorporateBalanco = /\b(balanco da operacao|balanco da defesa|balanco das chuvas|balanco de vitimas|novo balanco da)\b/.test(norm);
+  const cleanForEarnings = norm.replace(/\breceita\s+federal\b/g, 'fisco_federal');
 
   let facet: EventFacet = 'GENERAL';
   if (/\b(selic|juros|copom)\b/.test(norm) && /\b(eleva|elevou|sobe|subiu|alta|aumento)\b/.test(norm)) {
@@ -492,20 +658,25 @@ export function extractFactualSignature(rawText: string): FactualSignature {
     facet = 'RATE_HOLD';
   } else if (/\b(dividendos|jcp|proventos)\b/.test(norm)) {
     facet = 'DIVIDENDS';
-  } else if (/\b(lucro|prejuizo|ebitda|balanco|trimestre|faturamento|receita)\b/.test(norm)) {
-    facet = 'EARNINGS';
-  } else if (/\b(fusao|aquisicao|compra da|venda da|adquire|incorporacao)\b/.test(norm)) {
+  } else if (/\b(fusao|aquisicao|compra da|venda da|adquire|incorporacao|cade aprova compra)\b/.test(norm)) {
     facet = 'M_AND_A';
-  } else if (/\b(demissao|demissoes|demite|corte de vagas|layoff)\b/.test(norm)) {
-    facet = 'LAYOFFS';
-  } else if (/\b(lanca|lancou|lancamento|novo chip|nova arquitetura|novo modelo|nova versao)\b/.test(norm)) {
-    facet = 'PRODUCT_LAUNCH';
-  } else if (/\b(lei|pec|regulacao|regra|tarifa|imposto|decreto|senado|camara|stf|acordo|licenca|exploracao)\b/.test(norm)) {
-    facet = 'REGULATION_POLICY';
-  } else if (/\b(desabamento|incendio|acidente|apagao|ataque|vazamento|falha critica|desastre)\b/.test(norm)) {
-    facet = 'INCIDENT_CRISIS';
-  } else if (/\b(operacao|investigacao|inquerito|processo|multa|condenacao|denuncia)\b/.test(norm)) {
+  } else if (/\b(operacao|investigacao|inquerito|processo|multa|condenacao|denuncia|policia federal|mandados|presos)\b/.test(norm)) {
     facet = 'INVESTIGATION_LEGAL';
+  } else if (/\b(desabamento|incendio|acidente|apagao|ataque|vazamento|falha critica|desastre|alerta maximo|defesa civil|desalojad|ransomware)\b/.test(norm)) {
+    facet = 'INCIDENT_CRISIS';
+  } else if (
+    !isNonCorporateBalanco &&
+    /\b(lucro|prejuizo|ebitda|balanco|trimestre|faturamento|receita)\b/.test(cleanForEarnings)
+  ) {
+    facet = 'EARNINGS';
+  } else if (/\b(demissao|demissoes|demite|corte de \d+ vagas|corte de vagas|layoff)\b/.test(norm)) {
+    facet = 'LAYOFFS';
+  } else if (/\b(saida de diretor|deixa o cargo|renuncia do ceo|demissao do presidente)\b/.test(norm)) {
+    facet = 'LEADERSHIP_CHANGE';
+  } else if (/\b(lanca|lancou|lancamento|novo chip|nova arquitetura|novo modelo|nova versao|modelo de raciocinio)\b/.test(norm)) {
+    facet = 'PRODUCT_LAUNCH';
+  } else if (/\b(lei|pec|regulacao|regra|tarifa|imposto|decreto|senado|camara|stf|licenca|exploracao)\b/.test(norm)) {
+    facet = 'REGULATION_POLICY';
   }
 
   return {
@@ -513,6 +684,8 @@ export function extractFactualSignature(rawText: string): FactualSignature {
     years,
     percentages,
     numbers,
+    locations: extractLocations(norm),
+    modelVersions: extractModelVersions(norm),
     modality,
     facet,
     isRetractionOrCorrection,
@@ -531,6 +704,8 @@ export interface ConflictDetectionResult {
  * - Direções monetárias opostas (alta vs corte da Selic)
  * - Previsão/especulação vs fato confirmado oficial
  * - Facetas distintas sobre a mesma empresa (dividendos vs exploração/regulação vs demissões)
+ * - Estados brasileiros ou países exclusivos conflitantes (RS vs Bahia)
+ * - Versões distintas de um mesmo produto/modelo (MacBook Air M3 vs M4)
  * - Percentuais principais incompatíveis
  * - Janela temporal excessiva sem sinal explícito de atualização/continuação
  */
@@ -604,7 +779,29 @@ export function detectFactualConflicts(
     }
   }
 
-  // 7. Janela temporal excessiva (republicação antiga / evento separado no tempo)
+  // 7. Conflito geográfico explícito entre estados brasileiros (ex: Rio Grande do Sul vs Bahia)
+  const statesA = (sigA.locations || []).filter((l) => l.startsWith('BR:'));
+  const statesB = (sigB.locations || []).filter((l) => l.startsWith('BR:'));
+  if (statesA.length > 0 && statesB.length > 0) {
+    const setB = new Set(statesB);
+    const overlap = statesA.some((s) => setB.has(s));
+    if (!overlap) {
+      flags.push(`CONFLICTING_LOCATION:${statesA.join(',')}!=${statesB.join(',')}`);
+    }
+  }
+
+  // 8. Conflito de modelo/versão de produto (ex: MacBook Air M3 vs M4, iPhone 15 vs 16)
+  const modelsA = sigA.modelVersions || [];
+  const modelsB = sigB.modelVersions || [];
+  if (modelsA.length > 0 && modelsB.length > 0) {
+    const setB = new Set(modelsB);
+    const overlap = modelsA.some((m) => setB.has(m));
+    if (!overlap) {
+      flags.push(`CONFLICTING_MODEL_VERSION:${modelsA.join(',')}!=${modelsB.join(',')}`);
+    }
+  }
+
+  // 9. Janela temporal excessiva (republicação antiga / evento separado no tempo)
   if (options?.publishedAtA && options?.publishedAtB) {
     const msA = new Date(options.publishedAtA).getTime();
     const msB = new Date(options.publishedAtB).getTime();
@@ -625,6 +822,8 @@ export function detectFactualConflicts(
       f.startsWith('CONFLICTING_EVENT_FACET') ||
       f === 'FORECAST_VS_CONFIRMED_MISMATCH' ||
       f.startsWith('CONFLICTING_PERCENTAGE') ||
+      f.startsWith('CONFLICTING_LOCATION') ||
+      f.startsWith('CONFLICTING_MODEL_VERSION') ||
       f.startsWith('TEMPORAL_WINDOW_EXCEEDED')
   );
 

@@ -662,16 +662,44 @@ CREATE POLICY "Usuário ou Super Admin edita o próprio perfil" ON public.profil
     };
   }, [events.length]);
 
-  // Executar Ingestão Real com IA
+  // Executar Ingestão Real via Pipeline Canônico Server-Side V2.6.1 (com fallback seguro)
   const handleTriggerIngestion = async () => {
     setIngestionStatus('running');
     setLastLog([
-      'Iniciando rotina de ingestão em tempo real...',
-      'Consultando provedores de imprensa primária (GNews, NewsAPI, World News)...'
+      'Iniciando rotina de ingestão canônica (Intelligence Engine V2.6.1)...',
+      'Acionando /api/proxy/ingest com deduplicação 5 camadas, clustering cross-batch e vinculação de entidades...'
     ]);
-    addLog('INFO', 'INGESTION', 'Pipeline de ingestão iniciado.');
+    addLog('INFO', 'INGESTION', 'Pipeline de ingestão canônico iniciado.');
 
     try {
+      if (isSupabaseConfigured) {
+        const serverRes = await adminService.triggerServerIngestion();
+        if (serverRes.success && serverRes.ingestion) {
+          const ing = serverRes.ingestion;
+          setLastLog((prev) => [
+            ...prev,
+            `Execução ${ing.executionId}: ${ing.articlesFetched} matérias coletadas (${ing.duplicatesRemoved} duplicatas removidas).`,
+            `Acontecimentos: +${ing.eventsCreated} novos, ${ing.eventsUpdated} atualizados, ${ing.eventsUnchanged} inalterados.`,
+            `Entidades vinculadas: ${ing.entityLinksCreated} · Ambíguos em revisão: ${ing.ambiguousQueued} · SQL: ${ing.sqlQueriesCount} queries (${ing.durationMs}ms).`
+          ]);
+          setIngestionStatus('success');
+          addLog(
+            'SUCCESS',
+            'INGESTION_V2_6_1',
+            `Pipeline canônico concluído (+${ing.eventsCreated} novos, ${ing.eventsUpdated} atualizados, ${ing.entityLinksCreated} vínculos).`
+          );
+          showToast(
+            `Ingestão V2.6.1 concluída: +${ing.eventsCreated} novos, ${ing.eventsUpdated} atualizados, ${ing.duplicatesRemoved} duplicatas barradas.`
+          );
+          loadDatabaseData();
+          return;
+        }
+        setLastLog((prev) => [
+          ...prev,
+          `Aviso: rota server-side indisponível (${serverRes.error || 'fallback local'}). Alternando para fluxo direto...`
+        ]);
+      }
+
       const batch = await newsIngestionService.fetchIncomingNewsBatch();
       setLastLog((prev) => [
         ...prev,

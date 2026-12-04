@@ -60,9 +60,39 @@ export interface UpstreamArticle {
   topicSlug: string;
 }
 
+export interface DryRunClusterPreview {
+  title: string;
+  action: 'CREATE' | 'UPDATE' | 'ATTACH_NON_MATERIAL' | 'UNCHANGED';
+  editorialState: EditorialLifecycleState;
+  sourceDiversityCount: number;
+  articleCount: number;
+  relevanceScore: number;
+  confidenceScore: number;
+  hasMaterialChange: boolean;
+  whatChanged: string | null;
+  significantChangeReason?: string;
+  entityIdsCount: number;
+}
+
+export interface DryRunSimulationSummary {
+  articlesReceived: number;
+  validUniqueArticles: number;
+  duplicatesRemoved: number;
+  wouldCreateEvents: number;
+  wouldUpdateEvents: number;
+  wouldAttachOnlyEvents: number;
+  wouldLeaveUnchanged: number;
+  wouldQueueAmbiguous: number;
+  wouldLinkEntities: number;
+  wouldNotifyCount: number;
+  predictedAvgSourcesPerEvent: number;
+  clusters: DryRunClusterPreview[];
+}
+
 export interface IngestionResult {
   executionId: string;
   success: boolean;
+  dryRun?: boolean;
   articlesFetched: number;
   deduplicatedCount: number;
   articlesPersisted: number;
@@ -78,8 +108,12 @@ export interface IngestionResult {
   aiCallsCount?: number;
   aiFailuresCount?: number;
   sqlQueriesCount?: number;
+  comparisonsExecuted?: number;
+  comparisonsAvoided?: number;
+  clusteringDurationMs?: number;
   durationMs: number;
   providers: Record<string, { configured: boolean; count: number; error?: string }>;
+  dryRunPreview?: DryRunSimulationSummary;
   error?: string;
 }
 
@@ -257,7 +291,7 @@ export async function fetchAllUpstreamArticles(keywords = ['brasil', 'economia',
   };
 
   if (keys.GNEWS) {
-    for (const kw of keywords.slice(0, 2)) {
+    for (const kw of keywords.slice(0, 3)) {
       try {
         const url = `https://gnews.io/api/v4/search?q=${encodeURIComponent(kw)}&lang=pt&country=br&max=10&apikey=${keys.GNEWS}`;
         if (isAllowedDomain(url)) {
@@ -303,9 +337,9 @@ export async function fetchAllUpstreamArticles(keywords = ['brasil', 'economia',
   }
 
   if (keys.NEWSAPI) {
-    for (const kw of keywords.slice(0, 2)) {
+    for (const kw of keywords.slice(0, 3)) {
       try {
-        const url = `https://newsapi.org/v2/everything?q=${encodeURIComponent(kw)}&pageSize=10&apiKey=${keys.NEWSAPI}`;
+        const url = `https://newsapi.org/v2/everything?q=${encodeURIComponent(kw)}&language=pt&sortBy=publishedAt&pageSize=10&apiKey=${keys.NEWSAPI}`;
         if (isAllowedDomain(url)) {
           const ctrl = new AbortController();
           const to = setTimeout(() => ctrl.abort(), 6000);
@@ -354,7 +388,8 @@ export async function fetchAllUpstreamArticles(keywords = ['brasil', 'economia',
 
   if (keys.WORLD_NEWS) {
     try {
-      const url = `https://api.worldnewsapi.com/search-news?text=brasil&language=pt&number=10&api-key=${keys.WORLD_NEWS}`;
+      const wnQuery = keywords[0] || 'brasil';
+      const url = `https://api.worldnewsapi.com/search-news?text=${encodeURIComponent(wnQuery)}&language=pt&number=10&api-key=${keys.WORLD_NEWS}`;
       if (isAllowedDomain(url)) {
         const ctrl = new AbortController();
         const to = setTimeout(() => ctrl.abort(), 6000);
@@ -422,15 +457,20 @@ export async function runServerSideIngestion(options?: {
   enableAiEnrichment?: boolean;
   maxAiCalls?: number;
   aiFetchFn?: typeof fetch;
+  dryRun?: boolean;
+  candidateWindowDays?: number;
+  maxCandidateEvents?: number;
 }): Promise<IngestionResult> {
   const startTime = Date.now();
-  const executionId = `ingest-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+  const isDryRun = options?.dryRun === true;
+  const executionId = `${isDryRun ? 'dryrun' : 'ingest'}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
   const deps = getIngestionDeps();
 
   if (!deps.isPostgresConfigured()) {
     return {
       executionId,
       success: false,
+      dryRun: isDryRun,
       articlesFetched: 0,
       deduplicatedCount: 0,
       articlesPersisted: 0,
@@ -455,6 +495,7 @@ export async function runServerSideIngestion(options?: {
       return {
         executionId,
         success: true,
+        dryRun: isDryRun,
         articlesFetched: rawArticles.length,
         deduplicatedCount: 0,
         articlesPersisted: 0,
@@ -467,8 +508,29 @@ export async function runServerSideIngestion(options?: {
         aiCallsCount: 0,
         aiFailuresCount: 0,
         sqlQueriesCount: 0,
+        comparisonsExecuted: 0,
+        comparisonsAvoided: 0,
+        clusteringDurationMs: 0,
         durationMs: Date.now() - startTime,
-        providers
+        providers,
+        ...(isDryRun
+          ? {
+              dryRunPreview: {
+                articlesReceived: rawArticles.length,
+                validUniqueArticles: 0,
+                duplicatesRemoved: initialDedup.duplicatesRemoved,
+                wouldCreateEvents: 0,
+                wouldUpdateEvents: 0,
+                wouldAttachOnlyEvents: 0,
+                wouldLeaveUnchanged: 0,
+                wouldQueueAmbiguous: 0,
+                wouldLinkEntities: 0,
+                wouldNotifyCount: 0,
+                predictedAvgSourcesPerEvent: 0,
+                clusters: [],
+              },
+            }
+          : {}),
       };
     }
 
@@ -484,12 +546,378 @@ export async function runServerSideIngestion(options?: {
     let aiFailuresCount = 0;
     let totalDuplicatesRemoved = initialDedup.duplicatesRemoved;
     let validUniqueCount = initialDedup.unique.length;
+    let comparisonsExecuted = 0;
+    let comparisonsAvoided = 0;
+    let clusteringDurationMs = 0;
 
     const eventsToNotify: SegmentedEventDispatchInput[] = [];
+    // Dry-run NUNCA chama IA paga e NUNCA grava no banco
     const enableAi =
-      options?.enableAiEnrichment ??
-      (process.env.ENABLE_HYBRID_AI_INGESTION === 'true' && !testIngestionDeps);
-    let aiBudget = Math.max(0, Number(options?.maxAiCalls ?? 3));
+      !isDryRun &&
+      (options?.enableAiEnrichment ??
+        (process.env.ENABLE_HYBRID_AI_INGESTION === 'true' && !testIngestionDeps));
+    let aiBudget = isDryRun ? 0 : Math.max(0, Number(options?.maxAiCalls ?? 3));
+    const candidateWindowDays = Math.max(1, Math.min(30, Number(options?.candidateWindowDays ?? 7)));
+    const maxCandidateEvents = Math.max(20, Math.min(250, Number(options?.maxCandidateEvents ?? 120)));
+
+    // =========================================================================
+    // MODO DRY-RUN EDITORIAL SEGURO (M12): Zero writes SQL, zero outbox, zero IA paga
+    // =========================================================================
+    if (isDryRun) {
+      const qRead = async (text: string, params?: any[]) => {
+        sqlQueriesCount++;
+        return deps.executeSql(text, params);
+      };
+
+      const entityCatalog = await loadActiveEntityCatalog((sql, p) => qRead(sql, p));
+      const entityMatchers = compileEntityMatchers(entityCatalog);
+
+      const candidateUrls = initialDedup.unique.map((a) => a.canonicalUrl);
+      const candidateHashes = initialDedup.unique.map((a) => a.contentHash);
+      const knownCanonicalUrls = new Set<string>();
+      const knownContentHashes = new Set<string>();
+
+      try {
+        const knownRes = await qRead(
+          `SELECT canonical_url, content_hash
+             FROM public.articles
+            WHERE canonical_url = ANY($1::text[])
+               OR (content_hash IS NOT NULL AND content_hash = ANY($2::text[]))`,
+          [candidateUrls, candidateHashes]
+        );
+        for (const r of knownRes.rows || []) {
+          if (r.canonical_url) knownCanonicalUrls.add(String(r.canonical_url));
+          if (r.content_hash) knownContentHashes.add(String(r.content_hash));
+        }
+      } catch {
+        const legacyKnownRes = await qRead(
+          `SELECT canonical_url FROM public.articles WHERE canonical_url = ANY($1::text[])`,
+          [candidateUrls]
+        );
+        for (const r of legacyKnownRes.rows || []) {
+          if (r.canonical_url) knownCanonicalUrls.add(String(r.canonical_url));
+        }
+      }
+
+      const newUniqueArticles = initialDedup.unique.filter(
+        (a) => !knownCanonicalUrls.has(a.canonicalUrl) && !knownContentHashes.has(a.contentHash)
+      );
+      totalDuplicatesRemoved += initialDedup.unique.length - newUniqueArticles.length;
+      validUniqueCount = newUniqueArticles.length;
+
+      if (newUniqueArticles.length === 0) {
+        return {
+          executionId,
+          success: true,
+          dryRun: true,
+          articlesFetched: rawArticles.length,
+          deduplicatedCount: 0,
+          articlesPersisted: 0,
+          eventsCreated: 0,
+          eventsUpdated: 0,
+          sourcesUpserted: 0,
+          entityLinksCreated: 0,
+          outboxEnqueued: 0,
+          notificationsCreated: 0,
+          duplicatesRemoved: totalDuplicatesRemoved,
+          ambiguousQueued: 0,
+          eventsUnchanged: initialDedup.unique.length,
+          aiCallsCount: 0,
+          aiFailuresCount: 0,
+          sqlQueriesCount,
+          comparisonsExecuted: 0,
+          comparisonsAvoided: 0,
+          clusteringDurationMs: 0,
+          durationMs: Date.now() - startTime,
+          providers,
+          dryRunPreview: {
+            articlesReceived: rawArticles.length,
+            validUniqueArticles: 0,
+            duplicatesRemoved: totalDuplicatesRemoved,
+            wouldCreateEvents: 0,
+            wouldUpdateEvents: 0,
+            wouldAttachOnlyEvents: 0,
+            wouldLeaveUnchanged: initialDedup.unique.length,
+            wouldQueueAmbiguous: 0,
+            wouldLinkEntities: 0,
+            wouldNotifyCount: 0,
+            predictedAvgSourcesPerEvent: 0,
+            clusters: [],
+          },
+        };
+      }
+
+      const sourceMap = new Map<string, { id: string; authority: number }>();
+      const uniqueDomains = Array.from(new Set(newUniqueArticles.map((a) => a.domain)));
+      try {
+        const existingSrcRes = await qRead(
+          `SELECT id, domain, COALESCE(authority_score, 80) AS authority_score FROM public.news_sources WHERE domain = ANY($1::text[])`,
+          [uniqueDomains]
+        );
+        for (const row of existingSrcRes.rows || []) {
+          sourceMap.set(String(row.domain), {
+            id: String(row.id),
+            authority: Number(row.authority_score || 80),
+          });
+        }
+      } catch {}
+
+      const clusterableArticles: ClusterableArticle[] = newUniqueArticles.map((art) => {
+        const srcInfo = sourceMap.get(art.domain);
+        const matchedEnts = matchCompiledEntities(`${art.title} • ${art.description || ''}`, entityMatchers);
+        return {
+          id: generateDeterministicUuidV5(`article:${art.canonicalUrl}`),
+          title: art.title,
+          description: art.description || '',
+          url: art.url,
+          canonicalUrl: art.canonicalUrl,
+          sourceName: art.sourceName,
+          domain: art.domain,
+          author: art.author,
+          imageUrl: art.imageUrl,
+          publishedAt: art.publishedAt || new Date().toISOString(),
+          category: art.category,
+          topicSlug: art.topicSlug,
+          entityIds: matchedEnts,
+          contentHash: art.contentHash,
+          dedupFingerprint: art.dedupFingerprint,
+          factualSignature: art.factualSignature,
+          sourceAuthority: srcInfo?.authority || 80,
+          isNewArticle: true,
+        };
+      });
+
+      const existingDbEvents: CandidateDbEvent[] = [];
+      try {
+        const dbEvRes = await qRead(
+          `SELECT
+             e.id, e.title, e.slug, e.summary, e.why_it_matters, e.status,
+             COALESCE(e.editorial_state, e.status, 'DEVELOPING') AS editorial_state,
+             COALESCE(e.relevance_score, 70) AS relevance_score,
+             COALESCE(e.article_count, 1) AS article_count,
+             COALESCE(e.revision, 1) AS revision,
+             e.published_at, e.last_updated_at, e.last_fact_change_at,
+             e.what_changed, e.update_history, e.primary_article_id, e.enrichment_provider,
+             COALESCE(
+               (SELECT array_agg(DISTINCT t.slug) FROM public.event_topics et JOIN public.topics t ON t.id::text = et.topic_id::text WHERE et.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS topic_slugs,
+             COALESCE(
+               (SELECT array_agg(DISTINCT ee.entity_id::text) FROM public.event_entities ee WHERE ee.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS entity_ids,
+             COALESCE(
+               (SELECT array_agg(DISTINCT ea.article_id::text) FROM public.event_articles ea WHERE ea.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS article_ids,
+             COALESCE(
+               (SELECT array_agg(DISTINCT ns.domain) FROM public.event_articles ea JOIN public.articles a ON a.id::text = ea.article_id::text JOIN public.news_sources ns ON ns.id::text = a.source_id::text WHERE ea.event_id::text = e.id::text),
+               ARRAY[]::text[]
+             ) AS domains
+           FROM public.events e
+           WHERE COALESCE(e.last_updated_at, e.published_at, e.created_at) >= NOW() - ($1::int * INTERVAL '1 day')
+           ORDER BY COALESCE(e.last_updated_at, e.published_at, e.created_at) DESC
+           LIMIT $2`,
+          [candidateWindowDays, maxCandidateEvents]
+        );
+        for (const r of dbEvRes.rows || []) {
+          existingDbEvents.push({
+            id: String(r.id),
+            title: String(r.title),
+            slug: String(r.slug),
+            summary: String(r.summary || ''),
+            whyItMatters: String(r.why_it_matters || ''),
+            status: (r.status || 'DEVELOPING') as LegacyEventStatus,
+            editorialState: (r.editorial_state || 'DEVELOPING') as EditorialLifecycleState,
+            relevanceScore: Number(r.relevance_score || 70),
+            articleCount: Number(r.article_count || 1),
+            revision: Number(r.revision || 1),
+            publishedAt: r.published_at ? new Date(r.published_at).toISOString() : new Date().toISOString(),
+            lastUpdatedAt: r.last_updated_at ? new Date(r.last_updated_at).toISOString() : new Date().toISOString(),
+            lastFactChangeAt: r.last_fact_change_at ? new Date(r.last_fact_change_at).toISOString() : null,
+            whatChanged: r.what_changed || null,
+            updateHistory: safeParseJsonArray<UpdateHistoryEntry>(r.update_history),
+            topicSlugs: Array.isArray(r.topic_slugs) ? r.topic_slugs.filter(Boolean) : [],
+            entityIds: Array.isArray(r.entity_ids) ? r.entity_ids.filter(Boolean) : [],
+            articleIds: Array.isArray(r.article_ids) ? r.article_ids.filter(Boolean) : [],
+            domains: Array.isArray(r.domains) ? r.domains.filter(Boolean) : [],
+            primaryArticleId: r.primary_article_id ? String(r.primary_article_id) : null,
+            factualSignature: extractFactualSignature(`${r.title} ${r.summary || ''}`),
+            enrichmentProvider: r.enrichment_provider || null,
+          });
+        }
+      } catch {
+        const legacyEvRes = await qRead(
+          `SELECT e.id, e.title, e.slug, e.summary, e.why_it_matters, e.status,
+                  COALESCE(e.relevance_score, 70) AS relevance_score,
+                  COALESCE(e.article_count, 1) AS article_count,
+                  COALESCE(e.revision, 1) AS revision,
+                  e.published_at, e.last_updated_at, e.primary_article_id
+             FROM public.events e
+            ORDER BY COALESCE(e.last_updated_at, e.published_at, e.created_at) DESC
+            LIMIT $1`,
+          [maxCandidateEvents]
+        );
+        for (const r of legacyEvRes.rows || []) {
+          existingDbEvents.push({
+            id: String(r.id),
+            title: String(r.title),
+            slug: String(r.slug),
+            summary: String(r.summary || ''),
+            whyItMatters: String(r.why_it_matters || ''),
+            status: (r.status || 'DEVELOPING') as LegacyEventStatus,
+            editorialState: (r.status || 'DEVELOPING') as EditorialLifecycleState,
+            relevanceScore: Number(r.relevance_score || 70),
+            articleCount: Number(r.article_count || 1),
+            revision: Number(r.revision || 1),
+            publishedAt: r.published_at ? new Date(r.published_at).toISOString() : new Date().toISOString(),
+            lastUpdatedAt: r.last_updated_at ? new Date(r.last_updated_at).toISOString() : new Date().toISOString(),
+            updateHistory: [],
+            topicSlugs: [],
+            entityIds: [],
+            articleIds: [],
+            domains: [],
+            primaryArticleId: r.primary_article_id ? String(r.primary_article_id) : null,
+            factualSignature: extractFactualSignature(`${r.title} ${r.summary || ''}`),
+          });
+        }
+      }
+
+      const outcome = clusterArticlesAgainstExistingAndBatch(clusterableArticles, existingDbEvents);
+      comparisonsExecuted = outcome.stats?.comparisonsExecuted || 0;
+      comparisonsAvoided = outcome.stats?.comparisonsAvoided || 0;
+      clusteringDurationMs = outcome.stats?.clusteringDurationMs || 0;
+
+      const topicCounts = new Map<string, number>();
+      for (const cl of outcome.clusters) {
+        topicCounts.set(cl.topicSlug, (topicCounts.get(cl.topicSlug) || 0) + 1);
+      }
+
+      let wouldCreateEvents = 0;
+      let wouldUpdateEvents = 0;
+      let wouldAttachOnlyEvents = 0;
+      let wouldLeaveUnchanged = 0;
+      let wouldLinkEntities = 0;
+      let wouldNotifyCount = 0;
+      let totalPredictedSources = 0;
+      const clusterPreviews: DryRunClusterPreview[] = [];
+
+      for (const cl of outcome.clusters) {
+        const primary = cl.anchorArticle;
+        const preLifecycle = evaluateLifecycleTransition(cl);
+        const scoreBreakdown = computeGlobalRelevanceScore({
+          publishedAt: cl.existingDbEvent?.publishedAt || primary.publishedAt,
+          lastUpdatedAt: primary.publishedAt,
+          sourceAuthorities: cl.articles.map((a) => a.article.sourceAuthority || 80),
+          sourceDiversityCount: preLifecycle.sourceDiversityCount,
+          articleCount: preLifecycle.totalArticleCount,
+          editorialState: preLifecycle.editorialState,
+          modality: primary.factualSignature.modality,
+          entityCount: cl.entityIds.length,
+          hasDescriptionEvidence: Boolean(primary.description && primary.description.length > 25),
+          sameTopicFrequencyInBatch: topicCounts.get(cl.topicSlug) || 1,
+        });
+        const lifecycle = evaluateLifecycleTransition(cl, { nextRelevanceScore: scoreBreakdown.total });
+
+        const hasNewUnlinkedArticles =
+          Boolean(cl.existingDbEvent) &&
+          cl.articles.some((a) => !cl.existingDbEvent!.articleIds.includes(a.article.id));
+
+        let action: DryRunClusterPreview['action'] = 'UNCHANGED';
+        if (!cl.existingDbEvent) {
+          action = 'CREATE';
+          wouldCreateEvents++;
+        } else if (lifecycle.hasMaterialChange) {
+          action = 'UPDATE';
+          wouldUpdateEvents++;
+        } else if (hasNewUnlinkedArticles) {
+          action = 'ATTACH_NON_MATERIAL';
+          wouldAttachOnlyEvents++;
+        } else {
+          wouldLeaveUnchanged++;
+        }
+
+        const structured = await enrichClusterHybrid(
+          cl,
+          lifecycle.editorialState,
+          lifecycle.whatChanged,
+          { enableAi: false, dryRun: true }
+        );
+        const allEntityIds = Array.from(
+          new Set([
+            ...cl.entityIds,
+            ...matchCompiledEntities(`${structured.title} • ${structured.summary} • ${structured.whyItMatters}`, entityMatchers),
+          ])
+        );
+        const existingEntSet = new Set(cl.existingDbEvent?.entityIds || []);
+        wouldLinkEntities += allEntityIds.filter((eid) => !existingEntSet.has(eid)).length;
+        if (lifecycle.shouldNotify) wouldNotifyCount++;
+        totalPredictedSources += lifecycle.sourceDiversityCount;
+
+        if (clusterPreviews.length < 25) {
+          clusterPreviews.push({
+            title: structured.title,
+            action,
+            editorialState: lifecycle.editorialState,
+            sourceDiversityCount: lifecycle.sourceDiversityCount,
+            articleCount: lifecycle.totalArticleCount,
+            relevanceScore: cl.existingDbEvent
+              ? Math.max(cl.existingDbEvent.relevanceScore, scoreBreakdown.total)
+              : scoreBreakdown.total,
+            confidenceScore: cl.confidenceScore,
+            hasMaterialChange: lifecycle.hasMaterialChange,
+            whatChanged: lifecycle.whatChanged,
+            significantChangeReason: lifecycle.significantChangeReason,
+            entityIdsCount: allEntityIds.length,
+          });
+        }
+      }
+
+      const predictedAvgSourcesPerEvent =
+        outcome.clusters.length > 0
+          ? Number((totalPredictedSources / outcome.clusters.length).toFixed(2))
+          : 0;
+
+      return {
+        executionId,
+        success: true,
+        dryRun: true,
+        articlesFetched: rawArticles.length,
+        deduplicatedCount: validUniqueCount,
+        articlesPersisted: 0,
+        eventsCreated: 0,
+        eventsUpdated: 0,
+        sourcesUpserted: 0,
+        entityLinksCreated: 0,
+        outboxEnqueued: 0,
+        notificationsCreated: 0,
+        duplicatesRemoved: totalDuplicatesRemoved,
+        ambiguousQueued: 0,
+        eventsUnchanged: 0,
+        aiCallsCount: 0,
+        aiFailuresCount: 0,
+        sqlQueriesCount,
+        comparisonsExecuted,
+        comparisonsAvoided,
+        clusteringDurationMs,
+        durationMs: Date.now() - startTime,
+        providers,
+        dryRunPreview: {
+          articlesReceived: rawArticles.length,
+          validUniqueArticles: validUniqueCount,
+          duplicatesRemoved: totalDuplicatesRemoved,
+          wouldCreateEvents,
+          wouldUpdateEvents,
+          wouldAttachOnlyEvents,
+          wouldLeaveUnchanged,
+          wouldQueueAmbiguous: outcome.ambiguousReviews.length,
+          wouldLinkEntities,
+          wouldNotifyCount,
+          predictedAvgSourcesPerEvent,
+          clusters: clusterPreviews,
+        },
+      };
+    }
 
     await deps.withTransaction(async (client) => {
       const q = async (text: string, params?: any[]) => {
@@ -733,7 +1161,7 @@ export async function runServerSideIngestion(options?: {
         });
       }
 
-      // 5. Prefetch em lote dos eventos recentes do banco para Cross-Batch Clustering (M02)
+      // 5. Prefetch em lote com janela temporal explícita dos eventos recentes do banco para Cross-Batch Clustering (M02 + M11)
       const existingDbEvents: CandidateDbEvent[] = [];
       await q(`SAVEPOINT sp_prefetch_db_events`);
       try {
@@ -763,8 +1191,10 @@ export async function runServerSideIngestion(options?: {
                ARRAY[]::text[]
              ) AS domains
            FROM public.events e
+           WHERE COALESCE(e.last_updated_at, e.published_at, e.created_at) >= NOW() - ($1::int * INTERVAL '1 day')
            ORDER BY COALESCE(e.last_updated_at, e.published_at, e.created_at) DESC
-           LIMIT 120`
+           LIMIT $2`,
+          [candidateWindowDays, maxCandidateEvents]
         );
         for (const r of dbEvRes.rows || []) {
           existingDbEvents.push({
@@ -819,8 +1249,10 @@ export async function runServerSideIngestion(options?: {
                ARRAY[]::text[]
              ) AS domains
            FROM public.events e
+           WHERE COALESCE(e.last_updated_at, e.published_at, e.created_at) >= NOW() - ($1::int * INTERVAL '1 day')
            ORDER BY COALESCE(e.last_updated_at, e.published_at, e.created_at) DESC
-           LIMIT 120`
+           LIMIT $2`,
+          [candidateWindowDays, maxCandidateEvents]
         );
         for (const r of legacyEvRes.rows || []) {
           existingDbEvents.push({
@@ -847,11 +1279,15 @@ export async function runServerSideIngestion(options?: {
         }
       }
 
-      // 6. M02 Clustering Cross-Batch + Lote + Detecção de Ambiguidade
-      const { clusters, ambiguousReviews } = clusterArticlesAgainstExistingAndBatch(
+      // 6. M02 Clustering Cross-Batch + Lote + Detecção de Ambiguidade (com pré-filtragem M11)
+      const clusteringRes = clusterArticlesAgainstExistingAndBatch(
         clusterableArticles,
         existingDbEvents
       );
+      const { clusters, ambiguousReviews } = clusteringRes;
+      comparisonsExecuted = clusteringRes.stats?.comparisonsExecuted || 0;
+      comparisonsAvoided = clusteringRes.stats?.comparisonsAvoided || 0;
+      clusteringDurationMs = clusteringRes.stats?.clusteringDurationMs || 0;
 
       // Contagem de frequência temática para anti-dominância (M04)
       const topicCounts = new Map<string, number>();
@@ -888,8 +1324,52 @@ export async function runServerSideIngestion(options?: {
           nextRelevanceScore: scoreBreakdown.total,
         });
 
-        // Se evento existente e nenhuma mudança material ocorreu, apenas marca unchanged (ou atualiza estado passivo se STABILIZED/CLOSED)
+        // Se evento existente e nenhuma mudança material ocorreu:
+        // - Ainda vincula event_articles para novas fontes repetitivas sem poluir revision/outbox
+        // - Backfill automático de entidades caso o evento estivesse sem vínculos
+        // - Atualiza estado passivo se STABILIZED/CLOSED
         if (cl.existingDbEvent && !lifecycle.hasMaterialChange) {
+          const prevArtIds = new Set(cl.existingDbEvent.articleIds);
+          const unlinkedNewItems = cl.articles.filter((item) => !prevArtIds.has(item.article.id));
+          if (unlinkedNewItems.length > 0) {
+            for (const item of unlinkedNewItems) {
+              await q(
+                `INSERT INTO public.event_articles (event_id, article_id, similarity_score, is_primary, created_at)
+                 VALUES ($1, $2, $3, false, NOW())
+                 ON CONFLICT (event_id, article_id) DO NOTHING`,
+                [eventUuid, item.article.id, item.similarityScore]
+              );
+            }
+            await q(`SAVEPOINT sp_non_material_counts`);
+            try {
+              await q(
+                `UPDATE public.events
+                    SET article_count = $2,
+                        source_diversity_count = $3,
+                        updated_at = NOW()
+                  WHERE id = $1`,
+                [eventUuid, lifecycle.totalArticleCount, lifecycle.sourceDiversityCount]
+              );
+              await q(`RELEASE SAVEPOINT sp_non_material_counts`);
+            } catch {
+              await q(`ROLLBACK TO SAVEPOINT sp_non_material_counts`);
+              await q(`UPDATE public.events SET article_count = $2, updated_at = NOW() WHERE id = $1`, [
+                eventUuid,
+                lifecycle.totalArticleCount,
+              ]);
+            }
+          }
+
+          if (cl.existingDbEvent.entityIds.length === 0 && cl.entityIds.length > 0) {
+            await q(`SAVEPOINT sp_entity_heal`);
+            try {
+              entityLinksCreated += await linkEventEntities((sql, p) => q(sql, p), eventUuid, cl.entityIds);
+              await q(`RELEASE SAVEPOINT sp_entity_heal`);
+            } catch {
+              await q(`ROLLBACK TO SAVEPOINT sp_entity_heal`);
+            }
+          }
+
           eventsUnchanged++;
           if (lifecycle.editorialState !== cl.existingDbEvent.editorialState) {
             await q(`SAVEPOINT sp_passive_state_update`);
@@ -912,6 +1392,7 @@ export async function runServerSideIngestion(options?: {
           lifecycle.whatChanged,
           {
             enableAi: enableAi && aiBudget > 0,
+            dryRun: false,
             aiCallBudgetRemaining: aiBudget,
             fetchFn: options?.aiFetchFn,
           }
@@ -1234,6 +1715,7 @@ export async function runServerSideIngestion(options?: {
     return {
       executionId,
       success: true,
+      dryRun: false,
       articlesFetched: rawArticles.length,
       deduplicatedCount: validUniqueCount,
       articlesPersisted,
@@ -1249,6 +1731,9 @@ export async function runServerSideIngestion(options?: {
       aiCallsCount,
       aiFailuresCount,
       sqlQueriesCount,
+      comparisonsExecuted,
+      comparisonsAvoided,
+      clusteringDurationMs,
       durationMs: Date.now() - startTime,
       providers,
     };
@@ -1258,6 +1743,7 @@ export async function runServerSideIngestion(options?: {
     return {
       executionId,
       success: false,
+      dryRun: isDryRun,
       articlesFetched: 0,
       deduplicatedCount: 0,
       articlesPersisted: 0,
