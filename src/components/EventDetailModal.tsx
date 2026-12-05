@@ -20,7 +20,9 @@ import {
   Pause,
   ExternalLink,
   Check,
-  Clock
+  Clock,
+  Plus,
+  Sparkles
 } from 'lucide-react';
 
 interface EventDetailModalProps {
@@ -29,6 +31,16 @@ interface EventDetailModalProps {
   onToggleSave: (eventId: string) => void;
   onOpenEntity?: (entity: Entity) => void;
   onToggleFollowEntity?: (entityId: string) => void;
+  onToggleFollowTopic?: (topicId: string) => void;
+  onToggleFollowSource?: (sourceId: string) => void;
+  followedEntityIds?: Set<string>;
+  followedTopicIds?: Set<string>;
+  followedSourceIds?: Set<string>;
+}
+
+function isSafeExternalUrl(rawUrl?: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  return /^https?:\/\//i.test(rawUrl.trim());
 }
 
 export const EventDetailModal: React.FC<EventDetailModalProps> = ({
@@ -36,7 +48,12 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
   onClose,
   onToggleSave,
   onOpenEntity,
-  onToggleFollowEntity
+  onToggleFollowEntity,
+  onToggleFollowTopic,
+  onToggleFollowSource,
+  followedEntityIds,
+  followedTopicIds,
+  followedSourceIds
 }) => {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [fontSize, setFontSize] = useState<'normal' | 'large' | 'xlarge'>('normal');
@@ -287,7 +304,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                       {fontSize === 'normal' ? 'Padrão' : fontSize === 'large' ? 'Grande' : 'Extra'}
                     </span>
                   </button>
-                  {event.sources[0]?.url && (
+                  {isSafeExternalUrl(event.sources[0]?.url) && (
                     <a
                       href={event.sources[0].url}
                       target="_blank"
@@ -370,6 +387,31 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                 </>
               )}
             </div>
+
+            {(event.updatedSinceViewed || event.readingState?.updatedSinceViewed) && (
+              <div className="p-3.5 rounded-xl bg-amber-950/35 border border-amber-700/50 text-xs text-amber-200 flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
+                <span>
+                  Este acontecimento recebeu uma atualização factual relevante desde a sua última leitura.
+                </span>
+              </div>
+            )}
+
+            {(event.explainability?.primaryReason || event.personalRelevanceReason) && (
+              <div className="p-3.5 rounded-xl bg-[#0c0d11] border border-zinc-800/80 space-y-1.5">
+                <div className="text-[10px] font-mono uppercase tracking-[0.12em] text-zinc-400">
+                  Por que você está vendo isso
+                </div>
+                <div className="text-xs text-zinc-200 font-medium">
+                  {event.explainability?.primaryReason || event.personalRelevanceReason}
+                </div>
+                {event.explainability?.reasons && event.explainability.reasons.length > 1 && (
+                  <div className="text-[11px] text-zinc-400">
+                    {event.explainability.reasons.slice(1).map((r) => r.label).join(' · ')}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Imagem Editorial Principal (exibida somente se válida) */}
@@ -464,32 +506,96 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
             )}
           </article>
 
-          {/* Entidades Relacionadas ao Fato */}
+          {/* Entidades Relacionadas ao Fato (com abrir perfil + seguir/seguindo) */}
           {event.entities && event.entities.length > 0 && (
             <section className="mt-8 pt-6 border-t border-zinc-900 space-y-3">
               <h3 className="text-[11px] font-mono uppercase tracking-[0.12em] text-zinc-400 font-semibold">
                 Entidades e personalidades citadas
               </h3>
               <div className="flex flex-wrap gap-2">
-                {event.entities.map((ent) => (
-                  <button
-                    key={ent.id}
-                    type="button"
-                    onClick={() => onOpenEntity?.(ent)}
-                    className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#0c0d11] hover:bg-zinc-900 border border-zinc-800/80 hover:border-zinc-700 text-xs text-zinc-200 transition cursor-pointer"
-                  >
-                    <EntityAvatar
-                      name={ent.name}
-                      type={ent.type}
-                      imageUrl={ent.imageUrl}
-                      logoUrl={ent.logoUrl || ent.avatarUrl}
-                      website={ent.website}
-                      brandColor={ent.brandColor}
-                      size="xs"
-                    />
-                    <span className="font-medium">{ent.name}</span>
-                  </button>
-                ))}
+                {event.entities.map((ent) => {
+                  const isEntFollowed = followedEntityIds ? followedEntityIds.has(ent.id) : Boolean(ent.isFollowed);
+                  return (
+                    <div
+                      key={ent.id}
+                      className="inline-flex items-center rounded-xl bg-[#0c0d11] border border-zinc-800/80 overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onOpenEntity?.(ent)}
+                        className="inline-flex items-center gap-2 px-3 min-h-[40px] hover:bg-zinc-900 text-xs text-zinc-200 transition cursor-pointer"
+                      >
+                        <EntityAvatar
+                          name={ent.name}
+                          type={ent.type}
+                          imageUrl={ent.imageUrl}
+                          logoUrl={ent.logoUrl || ent.avatarUrl}
+                          website={ent.website}
+                          brandColor={ent.brandColor}
+                          size="xs"
+                        />
+                        <span className="font-medium">{ent.name}</span>
+                      </button>
+                      {onToggleFollowEntity && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onToggleFollowEntity(ent.id);
+                            showToast(isEntFollowed ? `Deixou de seguir ${ent.name}` : `Seguindo ${ent.name}`);
+                          }}
+                          className={`px-2.5 min-h-[40px] border-l border-zinc-800/80 flex items-center justify-center transition cursor-pointer text-[11px] font-semibold ${
+                            isEntFollowed
+                              ? 'bg-zinc-800 text-white'
+                              : 'text-zinc-400 hover:text-white hover:bg-zinc-900'
+                          }`}
+                          aria-label={isEntFollowed ? `Deixar de seguir ${ent.name}` : `Seguir ${ent.name}`}
+                          title={isEntFollowed ? 'Seguindo' : 'Seguir'}
+                        >
+                          {isEntFollowed ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Tópicos / Temas Relacionados com Seguir */}
+          {event.topics && event.topics.length > 0 && (
+            <section className="mt-7 pt-6 border-t border-zinc-900 space-y-3">
+              <h3 className="text-[11px] font-mono uppercase tracking-[0.12em] text-zinc-400 font-semibold">
+                Tópicos deste acontecimento
+              </h3>
+              <div className="flex flex-wrap gap-2">
+                {event.topics.map((top) => {
+                  const isTopFollowed = followedTopicIds ? followedTopicIds.has(top.id) : Boolean(top.isFollowed);
+                  return (
+                    <div
+                      key={top.id}
+                      className="inline-flex items-center rounded-xl bg-[#0c0d11] border border-zinc-800/80 px-3 min-h-[40px] gap-2 text-xs text-zinc-200"
+                    >
+                      <span className="font-medium">#{top.name}</span>
+                      {onToggleFollowTopic && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onToggleFollowTopic(top.id);
+                            showToast(isTopFollowed ? `Deixou de seguir ${top.name}` : `Seguindo tema ${top.name}`);
+                          }}
+                          className={`px-2 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer ${
+                            isTopFollowed
+                              ? 'bg-zinc-800 text-white'
+                              : 'text-zinc-400 hover:text-white hover:bg-zinc-900'
+                          }`}
+                        >
+                          {isTopFollowed ? <Check className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
+                          <span>{isTopFollowed ? 'Seguindo' : 'Seguir'}</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </section>
           )}
@@ -501,32 +607,79 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                 Fontes jornalísticas verificadas
               </h3>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {event.sources.map((src) => (
-                  <a
-                    key={src.id}
-                    href={src.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#0c0d11] hover:bg-zinc-900 border border-zinc-800/80 hover:border-zinc-700 text-xs text-zinc-300 hover:text-white transition cursor-pointer"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <EntityAvatar
-                        name={src.sourceName}
-                        type="source"
-                        logoUrl={src.logoUrl}
-                        domain={src.domain}
-                        size="sm"
-                      />
-                      <div className="min-w-0">
-                        <div className="font-semibold text-white truncate">{src.sourceName}</div>
-                        {src.domain && (
-                          <div className="text-zinc-500 font-mono text-[11px] truncate">{src.domain}</div>
-                        )}
-                      </div>
+                {event.sources.map((src) => {
+                  const safeUrl = isSafeExternalUrl(src.url);
+                  const isSrcFollowed = followedSourceIds ? followedSourceIds.has(src.id) : false;
+                  return (
+                    <div
+                      key={src.id}
+                      className="flex items-stretch justify-between rounded-xl bg-[#0c0d11] border border-zinc-800/80 overflow-hidden"
+                    >
+                      {safeUrl ? (
+                        <a
+                          href={src.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex-1 min-w-0 flex items-center justify-between gap-3 px-4 py-3 hover:bg-zinc-900 text-xs text-zinc-300 hover:text-white transition cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <EntityAvatar
+                              name={src.sourceName}
+                              type="source"
+                              logoUrl={src.logoUrl}
+                              domain={src.domain}
+                              size="sm"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-white truncate">{src.sourceName}</div>
+                              {src.headline && (
+                                <div className="text-[11px] text-zinc-400 truncate">{src.headline}</div>
+                              )}
+                              {src.domain && (
+                                <div className="text-zinc-500 font-mono text-[10px] truncate">{src.domain}</div>
+                              )}
+                            </div>
+                          </div>
+                          <ExternalLink className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                        </a>
+                      ) : (
+                        <div className="flex-1 min-w-0 flex items-center gap-2.5 px-4 py-3 text-xs text-zinc-300">
+                          <EntityAvatar
+                            name={src.sourceName}
+                            type="source"
+                            logoUrl={src.logoUrl}
+                            domain={src.domain}
+                            size="sm"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-semibold text-white truncate">{src.sourceName}</div>
+                            {src.domain && (
+                              <div className="text-zinc-500 font-mono text-[10px] truncate">{src.domain}</div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                      {onToggleFollowSource && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onToggleFollowSource(src.id);
+                            showToast(isSrcFollowed ? `Deixou de seguir ${src.sourceName}` : `Seguindo ${src.sourceName}`);
+                          }}
+                          className={`px-3 min-w-[44px] border-l border-zinc-800/80 flex items-center justify-center transition cursor-pointer ${
+                            isSrcFollowed
+                              ? 'bg-zinc-800 text-white'
+                              : 'text-zinc-400 hover:text-white hover:bg-zinc-900'
+                          }`}
+                          title={isSrcFollowed ? 'Seguindo veículo' : 'Seguir veículo'}
+                          aria-label={isSrcFollowed ? `Deixar de seguir ${src.sourceName}` : `Seguir ${src.sourceName}`}
+                        >
+                          {isSrcFollowed ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
                     </div>
-                    <ExternalLink className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                  </a>
-                ))}
+                  );
+                })}
               </div>
             </section>
           )}

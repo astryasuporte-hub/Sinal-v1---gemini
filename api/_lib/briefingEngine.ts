@@ -33,6 +33,7 @@ import {
   buildEditorialBriefingHtml,
   type BriefingEmailEvent,
 } from '../../src/server/templateEngine.js';
+import { normalizeSlugToken } from './intelligence/userPersonalization.js';
 
 export type BriefingEditionType = 'MORNING' | 'EVENING';
 export type BriefingBatchType = BriefingEditionType | 'AUTO';
@@ -1868,10 +1869,13 @@ export const briefingEngine = {
       }
     };
 
-    const [entFollowRes, topicFollowRes, sourceFollowRes, recentEventsRes] = await Promise.all([
+    const [entFollowRes, topicFollowRes, sourceFollowRes, userPrefsThemeRes, profileThemeRes, hiddenEventsRes, recentEventsRes] = await Promise.all([
       safeSelect(() => (supabase as any).from('user_entity_follows').select('entity_id').eq('user_id', userId)),
       safeSelect(() => (supabase as any).from('user_topic_follows').select('topic_id').eq('user_id', userId)),
       safeSelect(() => (supabase as any).from('user_source_follows').select('source_id').eq('user_id', userId)),
+      safeSelect(() => (supabase as any).from('user_preferences').select('selected_themes').eq('id', userId).limit(1)),
+      safeSelect(() => (supabase as any).from('profiles').select('onboarding_data').eq('user_id', userId).limit(1)),
+      safeSelect(() => (supabase as any).from('user_hidden_events').select('event_id').eq('user_id', userId)),
       pool
         ? Promise.resolve({ data: pool.candidates, error: null })
         : queryEventsWithColumnFallback(supabase, cutoffIso, 60),
@@ -1899,9 +1903,13 @@ export const briefingEngine = {
             article_count: typeof e.article_count === 'number' ? e.article_count : undefined,
           }));
 
-    const candidates = excludedSet
-      ? rawMappedCandidates.filter((c) => !excludedSet.has(c.id))
-      : rawMappedCandidates;
+    const hiddenEventIds = new Set(
+      (hiddenEventsRes?.data || []).map((r: any) => String(r?.event_id || '')).filter(Boolean)
+    );
+
+    const candidates = rawMappedCandidates.filter(
+      (c) => (!excludedSet || !excludedSet.has(c.id)) && !hiddenEventIds.has(c.id)
+    );
 
     if (candidates.length === 0) {
       return [];
@@ -1916,6 +1924,22 @@ export const briefingEngine = {
     const followedSourceIds = new Set(
       (sourceFollowRes.data || []).map((r: any) => String(r.source_id)).filter(Boolean)
     );
+
+    const canonicalInterestSlugs = new Set<string>();
+    const prefThemeRow = Array.isArray(userPrefsThemeRes?.data) ? userPrefsThemeRes.data[0] : userPrefsThemeRes?.data;
+    if (Array.isArray(prefThemeRow?.selected_themes)) {
+      for (const th of prefThemeRow.selected_themes) {
+        const s = normalizeSlugToken(th);
+        if (s) canonicalInterestSlugs.add(s);
+      }
+    }
+    const profThemeRow = Array.isArray(profileThemeRes?.data) ? profileThemeRes.data[0] : profileThemeRes?.data;
+    if (Array.isArray(profThemeRow?.onboarding_data?.themes)) {
+      for (const th of profThemeRow.onboarding_data.themes) {
+        const s = normalizeSlugToken(th);
+        if (s) canonicalInterestSlugs.add(s);
+      }
+    }
 
     const boostedEventSignals = new Map<string, number>();
     const addBoost = (eventId: string) => {
@@ -2025,6 +2049,16 @@ export const briefingEngine = {
         const matchCount = boostedEventSignals.get(c.id) || 0;
         const followBoost = matchCount > 0 ? 25 + Math.min(matchCount - 1, 3) * 10 : 0;
 
+        const candidateThemeTokens = [
+          ...(c.topicNames || []).map((n) => normalizeSlugToken(n)),
+          ...(c.category ? [normalizeSlugToken(c.category)] : []),
+        ].filter(Boolean);
+        const onboardingInterestMatch =
+          matchCount === 0 &&
+          canonicalInterestSlugs.size > 0 &&
+          candidateThemeTokens.some((tok) => canonicalInterestSlugs.has(tok));
+        const onboardingInterestBoost = onboardingInterestMatch ? 12 : 0;
+
         let periodBoost = 0;
         if (hasPeriodBounds) {
           const pubMs = Date.parse(c.published_at || '');
@@ -2049,7 +2083,7 @@ export const briefingEngine = {
           ...c,
           topicIds: resolvedTopicIds,
           isFollowedMatch: matchCount > 0,
-          _effectiveScore: c.relevance_score + followBoost + periodBoost,
+          _effectiveScore: c.relevance_score + followBoost + onboardingInterestBoost + periodBoost,
         };
       })
       .sort((a, b) => {

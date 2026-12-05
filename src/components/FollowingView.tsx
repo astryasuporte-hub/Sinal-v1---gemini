@@ -121,9 +121,9 @@ export const FollowingView: React.FC<FollowingViewProps> = ({
           name: e.name,
           itemType,
           typeLabel,
-          category: e.sector || e.role || 'Tecnologia',
+          category: e.sector || e.role || 'Entidade',
           description: e.description,
-          recentEventsCount: e.recentEventsCount || 12,
+          recentEventsCount: typeof e.recentEventsCount === 'number' ? e.recentEventsCount : 0,
           brandColor: e.brandColor,
           imageUrl: e.imageUrl,
           logoUrl: e.logoUrl || e.avatarUrl,
@@ -146,7 +146,7 @@ export const FollowingView: React.FC<FollowingViewProps> = ({
           typeLabel: 'Tema',
           category: t.category,
           description: t.description,
-          recentEventsCount: t.recentEventsCount || 15,
+          recentEventsCount: typeof t.recentEventsCount === 'number' ? t.recentEventsCount : 0,
           brandColor: t.brandColor,
           notificationsEnabled: notif.alerts,
           briefingEnabled: notif.briefing,
@@ -166,7 +166,7 @@ export const FollowingView: React.FC<FollowingViewProps> = ({
           typeLabel: 'Fonte de Notícias',
           category: s.category,
           description: `Veículo jornalístico • ${s.domain}`,
-          recentEventsCount: s.recentEventsCount || 50,
+          recentEventsCount: typeof s.recentEventsCount === 'number' ? s.recentEventsCount : 0,
           brandColor: s.brandColor,
           logoUrl: s.logoUrl,
           domain: s.domain,
@@ -498,10 +498,12 @@ export const FollowingView: React.FC<FollowingViewProps> = ({
                   </div>
                 </div>
 
-                {/* Centro/Direita: Eventos Recentes */}
+                {/* Centro/Direita: Eventos Recentes Reais */}
                 <div className="hidden lg:block text-right pr-2 shrink-0">
                   <div className="text-xs text-zinc-400 font-mono">
-                    {item.recentEventsCount} eventos recentes
+                    {item.recentEventsCount > 0
+                      ? `${item.recentEventsCount} ${item.recentEventsCount === 1 ? 'evento recente' : 'eventos recentes'}`
+                      : 'Sem eventos recentes'}
                   </div>
                 </div>
 

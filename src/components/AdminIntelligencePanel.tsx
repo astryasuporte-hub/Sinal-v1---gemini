@@ -559,6 +559,139 @@ export const AdminIntelligencePanel: React.FC = () => {
             )}
           </div>
 
+          {/* SEÇÃO 5 — OBSERVABILIDADE DE FEEDS V2.7 (PII-FREE) */}
+          <div className="p-5 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Activity className="w-4 h-4 text-sky-400" />
+                <span>5. Observabilidade de Feeds V2.7 (Latência, Erros & Cursor)</span>
+              </div>
+              <span className="text-[11px] font-mono text-zinc-400">
+                Janela: {snapshot.feedObservability?.windowHours ?? 24}h · Fonte:{' '}
+                {snapshot.feedObservability?.source ?? 'in_memory_ring_buffer'} · Sem PII
+              </span>
+            </div>
+
+            {!snapshot.feedObservability ? (
+              <div className="p-3.5 rounded-xl bg-zinc-950/60 border border-zinc-800/80 text-xs text-zinc-400">
+                Telemetria de feeds indisponível neste ambiente.
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 text-xs">
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">REQUISIÇÕES (24H)</div>
+                    <div className="text-base font-bold text-white tabular-nums">
+                      {snapshot.feedObservability.totalRequests24h}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      Cache: {snapshot.feedObservability.cacheHitRatePct}%
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">LATÊNCIA MÉDIA / P95</div>
+                    <div className="text-base font-bold text-sky-300 tabular-nums">
+                      {snapshot.feedObservability.overallAvgDurationMs}ms / {snapshot.feedObservability.overallP95DurationMs}ms
+                    </div>
+                    <div className="text-[10px] text-zinc-500">Alvo p95 &lt; 1200ms</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">TAXA DE ERRO</div>
+                    <div
+                      className={`text-base font-bold tabular-nums ${
+                        snapshot.feedObservability.overallErrorRatePct >= 5 ? 'text-red-300' : 'text-emerald-300'
+                      }`}
+                    >
+                      {snapshot.feedObservability.overallErrorRatePct}%
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      Fallbacks: {snapshot.feedObservability.fallbackCount24h}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">RESPOSTAS VAZIAS</div>
+                    <div className="text-base font-bold text-white tabular-nums">
+                      {snapshot.feedObservability.overallEmptyRatePct}%
+                    </div>
+                    <div className="text-[10px] text-zinc-500">Leitura de feeds</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">USO DE CURSOR</div>
+                    <div className="text-base font-bold text-white tabular-nums">
+                      {snapshot.feedObservability.cursorPaginationUsagePct}%
+                    </div>
+                    <div className="text-[10px] text-zinc-500">Paginação determinística</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">FALHAS DE PREFS</div>
+                    <div
+                      className={`text-base font-bold tabular-nums ${
+                        snapshot.feedObservability.prefsFailureCount24h > 0 ? 'text-amber-300' : 'text-emerald-300'
+                      }`}
+                    >
+                      {snapshot.feedObservability.prefsFailureCount24h}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">Degradação parcial</div>
+                  </div>
+                </div>
+
+                {snapshot.feedObservability.alerts.length > 0 && (
+                  <div className="space-y-1.5">
+                    {snapshot.feedObservability.alerts.map((al) => (
+                      <div
+                        key={al.code}
+                        className={`p-2.5 rounded-xl border text-xs ${
+                          al.severity === 'CRITICAL'
+                            ? 'bg-red-950/30 border-red-800/60 text-red-200'
+                            : 'bg-amber-950/30 border-amber-800/50 text-amber-200'
+                        }`}
+                      >
+                        [{al.severity}] {al.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-zinc-800 text-[11px] font-mono text-zinc-400">
+                        <th className="py-2 pr-3">Modo</th>
+                        <th className="py-2 pr-3">Req (24h)</th>
+                        <th className="py-2 pr-3">Avg / P95</th>
+                        <th className="py-2 pr-3">SQL Médio</th>
+                        <th className="py-2 pr-3">Erros</th>
+                        <th className="py-2 pr-3">Vazios</th>
+                        <th className="py-2 pr-3">Cursor / Fallback</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-900 text-zinc-300 font-mono">
+                      {snapshot.feedObservability.byMode.map((row) => (
+                        <tr key={row.mode}>
+                          <td className="py-2 pr-3 text-white">{row.mode}</td>
+                          <td className="py-2 pr-3">{row.requests24h}</td>
+                          <td className="py-2 pr-3">
+                            {row.avgDurationMs}ms / {row.p95DurationMs}ms
+                          </td>
+                          <td className="py-2 pr-3">{row.avgSqlQueries}</td>
+                          <td className={`py-2 pr-3 ${row.errorCount > 0 ? 'text-red-300' : 'text-zinc-400'}`}>
+                            {row.errorCount} ({row.errorRatePct}%)
+                          </td>
+                          <td className="py-2 pr-3">
+                            {row.emptyCount} ({row.emptyRatePct}%)
+                          </td>
+                          <td className="py-2 pr-3 text-zinc-400">
+                            {row.cursorRequests} / {row.fallbackCount}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
+
           {/* Fila Segura de Revisão Editorial (Casos Ambíguos) */}
           <div className="p-5 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-4">
             <div className="flex items-center justify-between">

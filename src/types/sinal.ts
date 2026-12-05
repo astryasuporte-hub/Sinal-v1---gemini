@@ -67,6 +67,70 @@ export interface TimelineItem {
   description: string;
 }
 
+export type FeedExplainabilityReasonCode =
+  | 'followed_event_update'
+  | 'entity_follow'
+  | 'topic_follow'
+  | 'source_follow'
+  | 'user_interest_topic'
+  | 'saved_topic_affinity'
+  | 'updated_since_viewed'
+  | 'discovery_slot'
+  | 'global_relevance';
+
+export interface FeedExplainabilityReason {
+  code: FeedExplainabilityReasonCode;
+  kind: 'entity' | 'topic' | 'source' | 'update' | 'editorial';
+  label: string;
+  entityId?: string;
+  entityName?: string;
+  topicId?: string;
+  topicSlug?: string;
+  topicName?: string;
+  sourceId?: string;
+  sourceName?: string;
+}
+
+export interface FeedExplainability {
+  primaryReason: string;
+  reasons: FeedExplainabilityReason[];
+  isDiscoverySlot: boolean;
+  matchedFollowsCount: number;
+  coldStart: boolean;
+}
+
+export type ReadingContinuityStatus = 'unread' | 'viewed' | 'saved' | 'updated_since_viewed';
+
+export interface ReadingContinuityState {
+  status: ReadingContinuityStatus;
+  isViewed: boolean;
+  isSaved: boolean;
+  viewedAt: string | null;
+  updatedSinceViewed: boolean;
+  lastMaterialChangeAt: string | null;
+}
+
+export interface ExploreFacetsDto {
+  totalEvaluatedEvents: number;
+  updatedEventsCount: number;
+  topics: Array<{ name: string; slug: string; count: number; updatedCount: number }>;
+  trendingEntities: Array<{
+    id: string;
+    name: string;
+    type: string;
+    imageUrl?: string;
+    brandColor?: string;
+    count: number;
+  }>;
+  activeSources: Array<{
+    id: string;
+    name: string;
+    domain?: string;
+    logoUrl?: string;
+    count: number;
+  }>;
+}
+
 export interface Event {
   id: string;
   title: string;
@@ -78,6 +142,7 @@ export interface Event {
   category: string;
   publishedAt: string;
   updatedAt?: string;
+  lastFactChangeAt?: string | null;
   imageUrl?: string;
   entities: Entity[];
   topics: Topic[];
@@ -85,7 +150,13 @@ export interface Event {
   timeline: TimelineItem[];
   relevanceScore: number;
   globalRelevanceScore?: number;
+  personalRelevanceScore?: number;
+  discoveryScore?: number;
+  finalFeedScore?: number;
   personalRelevanceReason?: string | null;
+  explainability?: FeedExplainability;
+  readingState?: ReadingContinuityState;
+  updatedSinceViewed?: boolean;
   editorialState?: string;
   whatChanged?: string | null;
   confidenceScore?: number;

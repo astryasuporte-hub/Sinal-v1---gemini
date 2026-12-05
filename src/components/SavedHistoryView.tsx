@@ -919,7 +919,11 @@ export const SavedHistoryView: React.FC<SavedHistoryViewProps> = ({
                       <div className="flex items-center flex-wrap gap-2 pt-1">
                         <div className="flex items-center gap-1 text-[11px] font-medium text-zinc-400">
                           <Clock className="w-3 h-3 text-zinc-500" />
-                          <span>{event.sources?.length || 5} fontes</span>
+                          <span>
+                            {event.sources?.length
+                              ? `${event.sources.length} ${event.sources.length === 1 ? 'fonte' : 'fontes'}`
+                              : event.sourceCountText || 'Fonte verificada'}
+                          </span>
                         </div>
 
                         {/* Chips no Desktop (Mockup 06 & 07) */}

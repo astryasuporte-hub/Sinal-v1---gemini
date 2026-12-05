@@ -577,12 +577,16 @@ export const newsIngestionService = {
     try {
       // 1. Consulta a fonte canônica da verdade: /api/proxy/events + Supabase via eventService
       try {
-        const dbEvents = await eventService.getEvents(options);
-        if (dbEvents && dbEvents.length > 0) {
-          return dbEvents.map((e) => ({
+        const page = await eventService.getEventsPage(options);
+        if (page && Array.isArray(page.events) && page.events.length > 0) {
+          return page.events.map((e) => ({
             ...e,
             isSaved: savedIds ? savedIds.has(e.id) : Boolean(e.isSaved)
           }));
+        }
+        // Se o backend respondeu explicitamente com catálogo vazio sem erro nem token faltante, respeita [] se for consulta filtrada
+        if (page?.isEmpty && !page?.error) {
+          return [];
         }
       } catch (dbErr: any) {
         console.warn('[News Engine] Supabase/proxy não retornou eventos:', dbErr?.message);
@@ -662,7 +666,6 @@ export const newsIngestionService = {
           type: 'organization',
           description: `Veículo jornalístico cobrindo ${category}`,
           isFollowed: false,
-          interestCount: '+ 3.5K interesses',
           brandColor: badge.color
         };
 
@@ -791,7 +794,6 @@ export const newsIngestionService = {
           type: 'organization',
           description: `Veículo jornalístico reportando sobre ${q}`,
           isFollowed: false,
-          interestCount: '+ 2.8K interesses',
           brandColor: badge.color
         };
 

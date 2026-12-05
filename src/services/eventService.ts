@@ -95,6 +95,7 @@ function mapEventRow(row: any, sourcesMap: Record<string, SourceReference[]>): E
 export interface CatalogFetchResult {
   entities: Entity[];
   sources: Source[];
+  topics?: Topic[];
   unavailable?: boolean;
   partial?: boolean;
   degraded?: string[];
@@ -106,12 +107,59 @@ export interface CatalogFetchResult {
 interface ProxyCatalogPayload {
   entities?: Entity[];
   sources?: Source[];
+  topics?: Topic[];
   unavailable?: boolean;
   partial?: boolean;
   degraded?: string[];
   warning?: string;
   error?: string;
   code?: string;
+}
+
+export type FeedModeOption = 'home' | 'explore' | 'following' | 'trending';
+
+export interface EventsPageOptions {
+  limit?: number;
+  offset?: number;
+  cursor?: string | null;
+  mode?: FeedModeOption;
+  sort?: 'recent' | 'relevance' | 'personalized';
+  category?: string;
+  topic?: string;
+  q?: string;
+  entityId?: string;
+  sourceId?: string;
+  updatedOnly?: boolean;
+  includeExploreFacets?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface EventsPageResult {
+  events: Event[];
+  hasMore: boolean;
+  nextCursor?: string | null;
+  mode?: FeedModeOption;
+  personalized?: boolean;
+  coldStart?: boolean;
+  exploreFacets?: import('../types/sinal').ExploreFacetsDto;
+  isEmpty?: boolean;
+  unauthorized?: boolean;
+  error?: string;
+}
+
+const viewedThrottleMap = new Map<string, number>();
+const VIEWED_THROTTLE_MS = 20_000;
+
+async function getBearerAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (isSupabaseConfigured) {
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data?.session?.access_token;
+      if (token) headers.Authorization = `Bearer ${token}`;
+    } catch {}
+  }
+  return headers;
 }
 
 async function fetchCatalogFromProxy(): Promise<ProxyCatalogPayload> {
@@ -152,51 +200,103 @@ async function fetchCatalogFromProxy(): Promise<ProxyCatalogPayload> {
 
 export const eventService = {
   /**
-   * Busca paginada de acontecimentos com metadata hasMore.
+   * Busca paginada canônica de acontecimentos (suporta modos, filtros, cursor opaco V2 e AbortSignal).
+   * Regra crítica V2.7: Se o proxy responder HTTP 200 com `events: []` legítimo, nunca polui
+   * a resposta com fallback global não filtrado.
    */
-  async getEventsPage(options?: {
-    limit?: number;
-    offset?: number;
-    sort?: 'recent' | 'relevance' | 'personalized';
-    category?: string;
-  }): Promise<{ events: Event[]; hasMore: boolean }> {
+  async getEventsPage(options?: EventsPageOptions): Promise<EventsPageResult> {
     const limit = Math.max(1, Math.min(50, options?.limit ?? 30));
     const offset = Math.max(0, options?.offset ?? 0);
-    const sortParam = options?.sort ? `&sort=${encodeURIComponent(options.sort)}` : '';
-    const catParam = options?.category && options.category !== 'Todos' ? `&category=${encodeURIComponent(options.category)}` : '';
-    const cacheKey = `events:page:${limit}:${offset}:${options?.sort || 'default'}:${options?.category || 'all'}`;
+    const params = new URLSearchParams();
+    params.set('limit', String(limit));
+    if (options?.cursor) {
+      params.set('cursor', options.cursor);
+    } else {
+      params.set('offset', String(offset));
+    }
+    if (options?.mode) params.set('mode', options.mode);
+    if (options?.sort) params.set('sort', options.sort);
+    const topicFilter = options?.topic || (options?.category && options.category !== 'Todos' ? options.category : '');
+    if (topicFilter) params.set('category', topicFilter);
+    if (options?.q && options.q.trim()) params.set('q', options.q.trim());
+    if (options?.entityId) params.set('entityId', options.entityId);
+    if (options?.sourceId) params.set('sourceId', options.sourceId);
+    if (options?.updatedOnly) params.set('updatedOnly', 'true');
+    if (options?.includeExploreFacets) params.set('includeExploreFacets', 'true');
 
-    return dedupInFlight(cacheKey, async () => {
+    const cacheKey = `events:page:${params.toString()}`;
+
+    const runRequest = async (): Promise<EventsPageResult> => {
       try {
         const start = performance.now();
-        const headers: Record<string, string> = {};
-        if (isSupabaseConfigured) {
-          try {
-            const { data } = await supabase.auth.getSession();
-            const token = data?.session?.access_token;
-            if (token) headers.Authorization = `Bearer ${token}`;
-          } catch {}
-        }
-        const proxyUrl = `/api/proxy/events?limit=${limit}&offset=${offset}${sortParam}${catParam}`;
+        const headers = await getBearerAuthHeaders();
+        const proxyUrl = `/api/proxy/events?${params.toString()}`;
         const proxyRes = await fetchWithTimeoutAndRetry(proxyUrl, {
           timeoutMs: 9000,
-          retries: 1,
+          retries: options?.signal ? 0 : 1,
           headers: Object.keys(headers).length > 0 ? headers : undefined,
-        }).catch(() => null);
+          signal: options?.signal,
+        }).catch((err) => {
+          if (err?.name === 'AbortError') throw err;
+          return null;
+        });
+
         performanceMonitor.trackApiCall('/api/proxy/events', performance.now() - start, proxyRes?.status || 0);
-        if (proxyRes && proxyRes.ok) {
-          const body = await proxyRes.json();
-          if (Array.isArray(body.events) && body.events.length > 0) {
+
+        if (proxyRes) {
+          if (proxyRes.status === 401) {
             return {
-              events: body.events,
-              hasMore: Boolean(body.hasMore)
+              events: [],
+              hasMore: false,
+              nextCursor: null,
+              mode: options?.mode,
+              isEmpty: true,
+              unauthorized: true,
+              error: 'Faça login para acessar este feed personalizado.',
+            };
+          }
+
+          if (proxyRes.ok) {
+            const body = await proxyRes.json();
+            const list = Array.isArray(body?.events) ? body.events : [];
+            return {
+              events: list,
+              hasMore: Boolean(body?.hasMore),
+              nextCursor: body?.nextCursor || null,
+              mode: (body?.mode as FeedModeOption) || options?.mode,
+              personalized: Boolean(body?.personalized),
+              coldStart: Boolean(body?.coldStart),
+              exploreFacets: body?.exploreFacets,
+              isEmpty: list.length === 0,
             };
           }
         }
-      } catch {}
+      } catch (err: any) {
+        if (err?.name === 'AbortError') {
+          throw err;
+        }
+      }
+
+      // Nunca usar fallback sem filtro para modos autenticados/filtrados se o backend não estiver disponível
+      if (
+        options?.mode === 'following' ||
+        options?.q ||
+        options?.entityId ||
+        options?.sourceId ||
+        options?.updatedOnly
+      ) {
+        return {
+          events: [],
+          hasMore: false,
+          nextCursor: null,
+          mode: options?.mode,
+          isEmpty: true,
+          error: 'Não foi possível carregar este filtro no momento.',
+        };
+      }
 
       if (!isSupabaseConfigured) {
-        return { events: [], hasMore: false };
+        return { events: [], hasMore: false, nextCursor: null, isEmpty: true };
       }
 
       try {
@@ -207,7 +307,7 @@ export const eventService = {
           .range(offset, offset + limit);
 
         if (error || !eventsData || eventsData.length === 0) {
-          return { events: [], hasMore: false };
+          return { events: [], hasMore: false, nextCursor: null, isEmpty: true };
         }
 
         const hasMore = eventsData.length > limit;
@@ -241,31 +341,130 @@ export const eventService = {
 
         return {
           events: pageRows.map((row: any) => mapEventRow(row, sourcesMap)),
-          hasMore
+          hasMore,
+          nextCursor: null,
+          isEmpty: pageRows.length === 0,
         };
       } catch {
-        return { events: [], hasMore: false };
+        return { events: [], hasMore: false, nextCursor: null, isEmpty: true };
       }
-    });
+    };
+
+    if (options?.signal) {
+      return runRequest();
+    }
+    return dedupInFlight(cacheKey, runRequest);
   },
 
   /**
    * Busca a lista de acontecimentos (Events) cadastrados no Supabase com suas fontes e entidades reais
    */
-  async getEvents(options?: {
-    limit?: number;
-    offset?: number;
-    sort?: 'recent' | 'relevance' | 'personalized';
-    category?: string;
-  }): Promise<Event[]> {
+  async getEvents(options?: EventsPageOptions): Promise<Event[]> {
     const page = await this.getEventsPage(options);
     return page.events;
+  },
+
+  /**
+   * Persiste leitura de um acontecimento (`POST /api/proxy/events` action: `mark_viewed`)
+   * com deduplicação local (20s) + server-side em `user_viewed_events`.
+   */
+  async recordEventViewed(
+    eventId: string,
+    eventUpdatedAt?: string | null
+  ): Promise<{ success: boolean; throttled?: boolean; viewedAt?: string }> {
+    if (!eventId) return { success: false };
+
+    const now = Date.now();
+    const lastRecorded = viewedThrottleMap.get(eventId) || 0;
+    if (now - lastRecorded < VIEWED_THROTTLE_MS) {
+      return { success: true, throttled: true };
+    }
+    viewedThrottleMap.set(eventId, now);
+
+    try {
+      const headers = await getBearerAuthHeaders();
+      if (!headers.Authorization) {
+        return { success: false };
+      }
+      const res = await fetchWithTimeoutAndRetry('/api/proxy/events', {
+        method: 'POST',
+        timeoutMs: 6000,
+        retries: 0,
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: JSON.stringify({
+          action: 'mark_viewed',
+          eventId,
+          eventUpdatedAt: eventUpdatedAt || undefined,
+        }),
+      }).catch(() => null);
+
+      if (!res || !res.ok) {
+        return { success: false };
+      }
+      const data = await res.json().catch(() => ({}));
+      return {
+        success: Boolean(data?.success ?? true),
+        throttled: Boolean(data?.throttled),
+        viewedAt: data?.viewedAt,
+      };
+    } catch {
+      return { success: false };
+    }
+  },
+
+  /**
+   * Oculta ou reexibe acontecimento para o usuário autenticado (`user_hidden_events`).
+   */
+  async toggleHideEvent(
+    eventId: string,
+    action: 'toggle_hide' | 'hide_event' | 'unhide_event' = 'hide_event'
+  ): Promise<{ success: boolean; hidden?: boolean; error?: string }> {
+    if (!eventId) return { success: false, error: 'eventId inválido' };
+    try {
+      const headers = await getBearerAuthHeaders();
+      if (!headers.Authorization) {
+        return { success: false, error: 'Faça login para ocultar acontecimentos.' };
+      }
+      const res = await fetchWithTimeoutAndRetry('/api/proxy/events', {
+        method: 'POST',
+        timeoutMs: 6000,
+        retries: 0,
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: JSON.stringify({
+          action,
+          eventId,
+        }),
+      }).catch(() => null);
+
+      if (!res || !res.ok) {
+        return { success: false, error: 'Não foi possível atualizar visibilidade do acontecimento.' };
+      }
+      const data = await res.json().catch(() => ({}));
+      invalidateRequestCache('events:page:');
+      return {
+        success: Boolean(data?.success ?? true),
+        hidden: typeof data?.hidden === 'boolean' ? data.hidden : action !== 'unhide_event',
+      };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Erro de rede ao ocultar acontecimento.' };
+    }
   },
 
   /**
    * Busca tópicos cadastrados no banco com deduplicação e SWR curto (60s)
    */
   async getTopics(): Promise<Topic[]> {
+    const proxyCatalog = await fetchCatalogFromProxy();
+    if (!proxyCatalog.unavailable && Array.isArray(proxyCatalog.topics) && proxyCatalog.topics.length > 0) {
+      return proxyCatalog.topics;
+    }
+
     if (!isSupabaseConfigured) return [];
     return swrFetch('catalog:topics', 60_000, async () => {
       try {
@@ -291,7 +490,7 @@ export const eventService = {
   },
 
   /**
-   * Busca entidades e fontes canônicas preservando diagnósticos de indisponibilidade (503)
+   * Busca entidades, fontes e tópicos canônicos preservando diagnósticos de indisponibilidade (503)
    * e degradação parcial (`partial: true`) para exibição segura na interface.
    */
   async getCatalogDetailed(options?: { forceRefresh?: boolean }): Promise<CatalogFetchResult> {
@@ -303,11 +502,13 @@ export const eventService = {
     if (!proxyCatalog.unavailable) {
       const entities = Array.isArray(proxyCatalog.entities) ? proxyCatalog.entities : [];
       const sources = Array.isArray(proxyCatalog.sources) ? proxyCatalog.sources : [];
+      const topics = Array.isArray(proxyCatalog.topics) ? proxyCatalog.topics : [];
       const partial = Boolean(proxyCatalog.partial);
       const degraded = Array.isArray(proxyCatalog.degraded) ? proxyCatalog.degraded : undefined;
       return {
         entities,
         sources,
+        topics,
         partial,
         degraded,
         warning:
@@ -321,7 +522,7 @@ export const eventService = {
 
     if (isSupabaseConfigured) {
       try {
-        const [entitiesRes, sourcesRes] = await Promise.all([
+        const [entitiesRes, sourcesRes, topicsRes] = await Promise.all([
           supabase
             .from('entities')
             .select(ENTITY_COLUMNS)
@@ -331,15 +532,31 @@ export const eventService = {
             .from('news_sources')
             .select(SOURCE_COLUMNS)
             .or('is_active.is.null,is_active.eq.true')
+            .order('name'),
+          supabase
+            .from('topics')
+            .select(TOPIC_COLUMNS)
             .order('name')
         ]);
 
         const entitiesOk = !entitiesRes.error && Array.isArray(entitiesRes.data);
         const sourcesOk = !sourcesRes.error && Array.isArray(sourcesRes.data);
+        const topicsOk = !topicsRes.error && Array.isArray(topicsRes.data);
 
         if (entitiesOk || sourcesOk) {
           const entities = entitiesOk ? entitiesRes.data!.map(mapEntityRow) : [];
           const sources = sourcesOk ? sourcesRes.data!.map(mapSourceRow) : [];
+          const topics: Topic[] = topicsOk
+            ? topicsRes.data!.map((t: any) => ({
+                id: String(t.id),
+                name: t.name,
+                slug: t.slug,
+                description: t.description || '',
+                category: t.category || 'Tema',
+                isFollowed: false,
+                brandColor: t.brand_color || '#3b82f6'
+              }))
+            : [];
           const degraded: string[] = [];
           if (!entitiesOk) degraded.push('entities');
           if (!sourcesOk) degraded.push('sources');
@@ -347,6 +564,7 @@ export const eventService = {
           return {
             entities,
             sources,
+            topics,
             partial,
             degraded: partial ? degraded : undefined,
             warning: partial
@@ -358,6 +576,7 @@ export const eventService = {
         return {
           entities: [],
           sources: [],
+          topics: [],
           unavailable: true,
           code: proxyCatalog.code || 'CATALOG_UNAVAILABLE',
           error:
@@ -370,6 +589,7 @@ export const eventService = {
         return {
           entities: [],
           sources: [],
+          topics: [],
           unavailable: true,
           code: proxyCatalog.code || 'CATALOG_UNAVAILABLE',
           error: err?.message || proxyCatalog.error || 'Catálogo temporariamente indisponível.'
@@ -380,6 +600,7 @@ export const eventService = {
     return {
       entities: [],
       sources: [],
+      topics: [],
       unavailable: true,
       code: proxyCatalog.code || 'CATALOG_UNAVAILABLE',
       error: proxyCatalog.error || 'Catálogo temporariamente indisponível.'

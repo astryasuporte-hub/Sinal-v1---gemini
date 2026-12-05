@@ -28,6 +28,10 @@ import {
   NewsProviderHealthState,
   NewsProviderId,
 } from '../../intelligence/providerResilience.js';
+import {
+  FeedObservabilitySnapshotDto,
+  loadFeedObservabilitySummary,
+} from '../../intelligence/feedObservability.js';
 
 export interface IntelligenceReviewItem {
   id: string;
@@ -211,6 +215,7 @@ export interface IntelligenceOpsSnapshot {
     note: string | null;
     createdAt: string;
   }>;
+  feedObservability?: FeedObservabilitySnapshotDto;
 }
 
 function maskActorId(rawId: unknown): string {
@@ -725,6 +730,11 @@ export default async function handler(req: any, res: any) {
       });
     }
 
+    const feedObservability = await loadFeedObservabilitySummary({
+      sqlExec,
+      pgConfigured: pgCheck(),
+    });
+
     const snapshot: IntelligenceOpsSnapshot = {
       generatedAt: new Date().toISOString(),
       environment: {
@@ -788,6 +798,7 @@ export default async function handler(req: any, res: any) {
       recentRuns: recentRunsList,
       pendingReviews: Array.isArray(metrics?.pendingReviews) ? metrics.pendingReviews : [],
       recentAudits: Array.isArray(metrics?.recentAudits) ? metrics.recentAudits : [],
+      feedObservability,
     };
 
     return sendJson(res, 200, {

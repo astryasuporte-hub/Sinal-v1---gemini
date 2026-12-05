@@ -115,133 +115,81 @@ export const EntityDetailModal: React.FC<EntityDetailModalProps> = ({
     });
   };
 
-  // Cobertura de Acontecimentos Reais associados à entidade
+  // Cobertura de Acontecimentos Reais associados à entidade (sem fallback enganoso)
   const entityEvents = useMemo(() => {
-    const matches = allEvents.filter(
+    const entityNameLower = entity.name.toLowerCase();
+    return allEvents.filter(
       (ev) =>
-        ev.entities.some((e) => e.id === entity.id || e.name.toLowerCase() === entity.name.toLowerCase()) ||
-        ev.title.toLowerCase().includes(entity.name.toLowerCase()) ||
-        ev.summary.toLowerCase().includes(entity.name.toLowerCase())
+        ev.entities.some((e) => e.id === entity.id || e.name.toLowerCase() === entityNameLower) ||
+        ev.title.toLowerCase().includes(entityNameLower) ||
+        ev.summary.toLowerCase().includes(entityNameLower)
     );
-
-    // Se houver poucos eventos nos dados de mock, compor com eventos contextuais da própria entidade
-    if (matches.length > 0) return matches;
-
-    // Fallback contextual elegante com os eventos globais de alta relevância
-    return allEvents.slice(0, 3);
   }, [allEvents, entity]);
 
-  // Metadados enriquecidos específicos por entidade ou tipo
+  // Metadados e relacionamentos reais derivados dos acontecimentos da entidade
   const enrichedData = useMemo<EnrichedEntityData>(() => {
-    const nameLower = entity.name.toLowerCase();
+    const topicCounts = new Map<string, number>();
+    const sourceMap = new Map<string, { name: string; count: number }>();
 
-    if (nameLower.includes('apple')) {
-      return {
-        coverImage: 'https://images.unsplash.com/photo-1510557880182-3d4d3cba35a5?auto=format&fit=crop&w=1200&q=80',
-        location: 'Cupertino, Califórnia, EUA',
-        sector: 'Tecnologia',
-        website: 'apple.com',
-        websiteUrl: 'https://apple.com',
-        founded: '1976',
-        isVerified: true,
-        typeLabel: 'Empresa de tecnologia',
-        relatedTopics: [
-          { name: 'iPhone', count: '12K' },
-          { name: 'Inteligência artificial', count: '9K' },
-          { name: 'App Store', count: '6K' },
-          { name: 'Realidade aumentada', count: '4K' },
-          { name: 'Serviços', count: '4K' }
-        ],
-        relatedPeople: [
-          { name: 'Tim Cook', role: 'CEO da Apple', avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=120&q=80' },
-          { name: 'Craig Federighi', role: 'SVP de Software Engineering', avatar: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&w=120&q=80' },
-          { name: 'John Ternus', role: 'SVP de Hardware Engineering', avatar: 'https://images.unsplash.com/photo-1472099645785-5658abf4ff4e?auto=format&fit=crop&w=120&q=80' }
-        ],
-        topSources: [
-          { name: 'Bloomberg', label: 'B', color: '#1d1d1d' },
-          { name: 'Reuters', label: 'R', color: '#ff8000' },
-          { name: 'The Verge', label: 'V', color: '#e5125b' },
-          { name: 'CNBC', label: 'CNBC', color: '#005596' },
-          { name: 'Financial Times', label: 'FT', color: '#fcd0a1', textColor: '#333' }
-        ]
-      };
+    for (const ev of entityEvents) {
+      const evTopics = ev.topics && ev.topics.length > 0 ? ev.topics.map((t) => t.name) : [ev.category];
+      for (const tName of evTopics) {
+        if (!tName) continue;
+        topicCounts.set(tName, (topicCounts.get(tName) || 0) + 1);
+      }
+      for (const src of ev.sources || []) {
+        const sName = src.sourceName || src.domain;
+        if (!sName) continue;
+        const cur = sourceMap.get(sName) || { name: sName, count: 0 };
+        cur.count++;
+        sourceMap.set(sName, cur);
+      }
     }
 
-    if (nameLower.includes('nvidia')) {
-      return {
-        coverImage: 'https://images.unsplash.com/photo-1591488320449-011701bb6704?auto=format&fit=crop&w=1200&q=80',
-        location: 'Santa Clara, Califórnia, EUA',
-        sector: 'Semicondutores & IA',
-        website: 'nvidia.com',
-        websiteUrl: 'https://nvidia.com',
-        founded: '1993',
-        isVerified: true,
-        typeLabel: 'Empresa de semicondutores',
-        relatedTopics: [
-          { name: 'Inteligência artificial', count: '18K' },
-          { name: 'GPUs Blackwell', count: '14K' },
-          { name: 'Data Centers', count: '9K' },
-          { name: 'Computação Acelerada', count: '7K' }
-        ],
-        relatedPeople: [
-          { name: 'Jensen Huang', role: 'CEO da NVIDIA', avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=120&q=80' }
-        ],
-        topSources: [
-          { name: 'Reuters', label: 'R', color: '#ff8000' },
-          { name: 'Bloomberg', label: 'B', color: '#1d1d1d' },
-          { name: 'CNBC', label: 'CNBC', color: '#005596' },
-          { name: 'Valor Econômico', label: 'Valor', color: '#004b87' }
-        ]
-      };
-    }
+    const relatedTopics = Array.from(topicCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([name, count]) => ({
+        name,
+        count: `${count} ${count === 1 ? 'evento' : 'eventos'}`
+      }));
 
-    if (entity.type === 'person') {
-      return {
-        coverImage: undefined,
-        location: entity.sector || 'São Paulo, Brasil',
-        sector: entity.sector || 'Executivo',
-        website: entity.website || undefined,
-        websiteUrl: entity.website,
-        founded: undefined,
-        isVerified: true,
-        typeLabel: entity.role ? `Pessoa · ${entity.role}` : 'Pessoa de Relevância',
-        relatedTopics: [
-          { name: 'Liderança', count: '5K' },
-          { name: 'Inovação', count: '4K' },
-          { name: 'Economia', count: '3K' }
-        ],
-        relatedPeople: [],
-        topSources: [
-          { name: 'Valor Econômico', label: 'Valor', color: '#004b87' },
-          { name: 'Folha de S.Paulo', label: 'Folha', color: '#003366' },
-          { name: 'Bloomberg', label: 'B', color: '#1d1d1d' }
-        ]
-      };
-    }
+    const topSources: EnrichedSource[] = Array.from(sourceMap.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 5)
+      .map((s) => ({
+        name: s.name,
+        label: s.name.slice(0, 3).toUpperCase(),
+        color: '#27272a'
+      }));
 
-    // Default genérico para outras empresas / organizações
+    const typeLabel =
+      entity.type === 'person'
+        ? entity.role
+          ? `Pessoa · ${entity.role}`
+          : 'Pessoa de Relevância'
+        : entity.type === 'organization'
+          ? 'Organização'
+          : 'Empresa';
+
+    const cleanWebsite = entity.website
+      ? entity.website.replace(/^https?:\/\//i, '').replace(/\/$/, '')
+      : undefined;
+
     return {
-      coverImage: 'https://images.unsplash.com/photo-1486406146926-c627a92ad1ab?auto=format&fit=crop&w=1200&q=80',
-      location: entity.sector ? `${entity.sector} · Global` : 'Global',
-      sector: entity.sector || 'Corporativo',
-      website: entity.website ? entity.website.replace('https://', '').replace('http://', '') : undefined,
+      coverImage: undefined,
+      location: entity.sector || undefined,
+      sector: entity.sector || undefined,
+      website: cleanWebsite,
       websiteUrl: entity.website,
-      founded: '1998',
+      founded: undefined,
       isVerified: true,
-      typeLabel: entity.type === 'company' ? 'Empresa' : entity.type === 'organization' ? 'Organização' : 'Entidade',
-      relatedTopics: [
-        { name: 'Mercado', count: '8K' },
-        { name: 'Tecnologia', count: '6K' },
-        { name: 'Regulação', count: '4K' }
-      ],
+      typeLabel,
+      relatedTopics,
       relatedPeople: [],
-      topSources: [
-        { name: 'Reuters', label: 'R', color: '#ff8000' },
-        { name: 'Bloomberg', label: 'B', color: '#1d1d1d' },
-        { name: 'Valor Econômico', label: 'Valor', color: '#004b87' }
-      ]
+      topSources
     };
-  }, [entity]);
+  }, [entity, entityEvents]);
 
   // Ícone / Monograma da Entidade
   const renderEntityLogo = () => {

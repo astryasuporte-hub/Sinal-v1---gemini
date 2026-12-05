@@ -1821,6 +1821,42 @@ export interface ProviderHealthItemDto {
   reason: string | null;
 }
 
+export interface FeedModeMetricsDto {
+  mode: 'home' | 'explore' | 'following' | 'trending' | 'catalog' | 'reading_state';
+  requests24h: number;
+  avgDurationMs: number;
+  p95DurationMs: number;
+  avgSqlQueries: number;
+  errorCount: number;
+  errorRatePct: number;
+  emptyCount: number;
+  emptyRatePct: number;
+  cursorRequests: number;
+  cacheHits: number;
+  fallbackCount: number;
+  prefsFailures: number;
+}
+
+export interface FeedObservabilityDto {
+  windowHours: number;
+  source: 'postgresql_telemetry' | 'in_memory_ring_buffer' | 'hybrid';
+  totalRequests24h: number;
+  overallAvgDurationMs: number;
+  overallP95DurationMs: number;
+  overallErrorRatePct: number;
+  overallEmptyRatePct: number;
+  cursorPaginationUsagePct: number;
+  cacheHitRatePct: number;
+  fallbackCount24h: number;
+  prefsFailureCount24h: number;
+  byMode: FeedModeMetricsDto[];
+  alerts: Array<{
+    severity: 'CRITICAL' | 'WARN' | 'INFO';
+    code: string;
+    message: string;
+  }>;
+}
+
 export interface IntelligenceOpsSnapshotDto {
   generatedAt: string;
   environment: {
@@ -1932,6 +1968,7 @@ export interface IntelligenceOpsSnapshotDto {
       recommendation: string;
     }>;
   };
+  feedObservability?: FeedObservabilityDto;
   recentRuns: Array<{
     runId: string;
     startedAt: string;

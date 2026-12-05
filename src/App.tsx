@@ -8,9 +8,7 @@ import {
   INITIAL_ENTITIES,
   INITIAL_TOPICS,
   INITIAL_SOURCES,
-  INITIAL_SUBSCRIPTION,
-  HIGHLIGHTED_ENTITIES,
-  TRENDING_SUBJECTS
+  INITIAL_SUBSCRIPTION
 } from './data/mockData';
 import { Event, Entity, Topic, Source, UserSubscription } from './types/sinal';
 import { EventCard } from './components/EventCard';
@@ -19,7 +17,8 @@ import { FatosBrLogo } from './components/FatosBrLogo';
 import type { HistoryItem } from './components/SavedHistoryView';
 import { authService } from './services/authService';
 import { userService } from './services/userService';
-import { eventService } from './services/eventService';
+import { eventService, FeedModeOption } from './services/eventService';
+import { invalidateRequestCache } from './services/requestCache';
 import { newsIngestionService } from './services/newsIngestionService';
 import { notificationService } from './services/notificationService';
 import { briefingService } from './services/briefingService';
@@ -367,6 +366,7 @@ export default function App() {
 
       const remoteEntities = catalogRes.entities || [];
       const remoteSources = catalogRes.sources || [];
+      const remoteTopics = catalogRes.topics || [];
 
       if (remoteEntities.length > 0) {
         setEntities((prev) => {
@@ -392,6 +392,20 @@ export default function App() {
               prevFollowById.get(src.id) ??
               prevFollowByDomain.get(src.domain.trim().toLowerCase()) ??
               src.isFollowed
+          }));
+        });
+      }
+
+      if (remoteTopics.length > 0) {
+        setTopics((prev) => {
+          const prevFollowById = new Map(prev.map((t) => [t.id, t.isFollowed]));
+          const prevFollowBySlug = new Map(prev.map((t) => [t.slug.trim().toLowerCase(), t.isFollowed]));
+          return remoteTopics.map((topic) => ({
+            ...topic,
+            isFollowed:
+              prevFollowById.get(topic.id) ??
+              prevFollowBySlug.get(topic.slug.trim().toLowerCase()) ??
+              topic.isFollowed
           }));
         });
       }
@@ -489,6 +503,13 @@ export default function App() {
   const [subscription, setSubscription] = useState<UserSubscription>(INITIAL_SUBSCRIPTION);
   const [hiddenEventIds, setHiddenEventIds] = useState<Set<string>>(new Set());
   const [savedEventIds, setSavedEventIds] = useState<Set<string>>(new Set());
+  const [feedNextCursor, setFeedNextCursor] = useState<string | null>(null);
+  const [feedHasMore, setFeedHasMore] = useState<boolean>(false);
+  const [isLoadingMoreFeed, setIsLoadingMoreFeed] = useState<boolean>(false);
+  const [feedSyncNonce, setFeedSyncNonce] = useState<number>(0);
+  const feedAbortRef = useRef<AbortController | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearchQuery = useDebounce(searchQuery, 200);
 
   // Histórico de Acontecimentos Abertos (Biblioteca Pessoal) persistido no localStorage (máx 50 itens)
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>(() => {
@@ -619,12 +640,137 @@ export default function App() {
       setIsFeedRefreshing(false);
       setFeedAnimationKey((k) => k + 1);
     }
+    if (isManualRefresh) {
+      invalidateRequestCache('events:page:');
+      setFeedSyncNonce((n) => n + 1);
+    }
   };
 
   // Coleta automática de notícias reais em tempo real ao carregar o Início
   useEffect(() => {
     loadRealTimeNews(false);
   }, []);
+
+  // Sincronização canônica server-driven por modo/filtro/sessão com AbortController e cursor V2.7
+  const loadCanonicalFeed = useCallback(
+    async (cursorToUse?: string | null) => {
+      const mode: FeedModeOption =
+        activeTab === 'following' ? 'following' : activeTab === 'trending' ? 'trending' : 'home';
+      const sort =
+        mode === 'home' ? 'personalized' : mode === 'trending' ? 'relevance' : 'recent';
+      const categoryParam = homeCategoryFilter !== 'all' ? homeCategoryFilter : undefined;
+      const queryParam = debouncedSearchQuery.trim() || undefined;
+
+      if (!cursorToUse) {
+        feedAbortRef.current?.abort();
+        const controller = new AbortController();
+        feedAbortRef.current = controller;
+        setIsFeedRefreshing(true);
+
+        try {
+          const result = await eventService.getEventsPage({
+            mode,
+            sort,
+            category: categoryParam,
+            q: queryParam,
+            limit: 20,
+            signal: controller.signal
+          });
+
+          if (controller.signal.aborted) return;
+
+          if (result.unauthorized && mode === 'following') {
+            setFeedNextCursor(null);
+            setFeedHasMore(false);
+            return;
+          }
+
+          if (!result.error) {
+            const viewedIds = new Set(historyItems.map((h) => h.event.id));
+            const hydrated = result.events.map((ev) => ({
+              ...ev,
+              isSaved: savedEventIds.has(ev.id) ? true : Boolean(ev.isSaved),
+              isViewed: ev.updatedSinceViewed
+                ? false
+                : viewedIds.has(ev.id)
+                  ? true
+                  : Boolean(ev.isViewed)
+            }));
+            setEvents(hydrated);
+            setFeedNextCursor(result.nextCursor || null);
+            setFeedHasMore(Boolean(result.hasMore && result.nextCursor));
+            if (mode === 'home' && !categoryParam && !queryParam && hydrated.length > 0) {
+              rateLimitService.saveCachedFeed(hydrated);
+            }
+          }
+        } catch (err: any) {
+          if (err?.name === 'AbortError') return;
+        } finally {
+          if (!controller.signal.aborted) {
+            setIsFeedRefreshing(false);
+            setIsLoading(false);
+          }
+        }
+        return;
+      }
+
+      setIsLoadingMoreFeed(true);
+      try {
+        const result = await eventService.getEventsPage({
+          mode,
+          sort,
+          category: categoryParam,
+          q: queryParam,
+          limit: 20,
+          cursor: cursorToUse
+        });
+        const viewedIds = new Set(historyItems.map((h) => h.event.id));
+        const hydratedMore = result.events.map((ev) => ({
+          ...ev,
+          isSaved: savedEventIds.has(ev.id) ? true : Boolean(ev.isSaved),
+          isViewed: ev.updatedSinceViewed
+            ? false
+            : viewedIds.has(ev.id)
+              ? true
+              : Boolean(ev.isViewed)
+        }));
+        setEvents((prev) => {
+          const existing = new Set(prev.map((e) => e.id));
+          return [...prev, ...hydratedMore.filter((e) => !existing.has(e.id))];
+        });
+        setFeedNextCursor(result.nextCursor || null);
+        setFeedHasMore(Boolean(result.hasMore && result.nextCursor));
+      } finally {
+        setIsLoadingMoreFeed(false);
+      }
+    },
+    [activeTab, homeCategoryFilter, debouncedSearchQuery, savedEventIds, historyItems]
+  );
+
+  useEffect(() => {
+    if (currentNav !== 'home') return;
+    if (
+      activeTab === 'for-you' &&
+      homeCategoryFilter === 'all' &&
+      !debouncedSearchQuery.trim() &&
+      !currentUser?.id &&
+      feedSyncNonce === 0
+    ) {
+      return;
+    }
+    void loadCanonicalFeed(null);
+    return () => {
+      feedAbortRef.current?.abort();
+    };
+  }, [
+    currentNav,
+    activeTab,
+    homeCategoryFilter,
+    debouncedSearchQuery,
+    currentUser?.id,
+    feedSyncNonce,
+    loadCanonicalFeed
+  ]);
 
   // Listener Global de Atalhos de Teclado (G+H, G+E, G+F, G+B, G+N, G+P, G+S, R, T, ?)
   useEffect(() => {
@@ -1012,8 +1158,6 @@ export default function App() {
   const [hasNewEventsBanner, setHasNewEventsBanner] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [hasError, setHasError] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
-  const debouncedSearchQuery = useDebounce(searchQuery, 200);
   const [visibleFeedLimit, setVisibleFeedLimit] = useState(12);
   const feedLoadMoreRef = useRef<HTMLDivElement | null>(null);
   const [isSearchingExternalApis, setIsSearchingExternalApis] = useState(false);
@@ -1112,17 +1256,34 @@ export default function App() {
     }
   }, [isSearchingExternalApis, savedEventIds]);
 
-  // Handler para abrir detalhe do evento e registrar no histórico real silenciosamente
+  // Handler para abrir detalhe do evento, persistir leitura server-side e atualizar histórico local
   const handleOpenEventDetail = (event: Event) => {
-    setActiveEventModal(event);
     const now = Date.now();
     const isoString = new Date(now).toISOString();
+    const openedEvent: Event = {
+      ...event,
+      isViewed: true,
+      viewedAt: isoString,
+      updatedSinceViewed: false,
+      readingState: event.readingState
+        ? {
+            ...event.readingState,
+            status: event.isSaved ? 'saved' : 'viewed',
+            isViewed: true,
+            viewedAt: isoString,
+            updatedSinceViewed: false,
+          }
+        : undefined
+    };
+
+    setActiveEventModal(openedEvent);
+    void eventService.recordEventViewed(event.id, event.updatedAt || null);
 
     setHistoryItems((prev) => {
       // Reabertura: remove ocorrência anterior se já existia para reposicioná-la no topo com novo horário
       const filtered = prev.filter((item) => item.event.id !== event.id);
       const updatedItem: HistoryItem = {
-        event: { ...event, isViewed: true, viewedAt: isoString },
+        event: openedEvent,
         openedAt: 'Agora há pouco',
         timestamp: now
       };
@@ -1131,7 +1292,14 @@ export default function App() {
 
     setEvents((prev) =>
       prev.map((e) =>
-        e.id === event.id ? { ...e, isViewed: true, viewedAt: isoString } : e
+        e.id === event.id
+          ? {
+              ...e,
+              isViewed: true,
+              viewedAt: isoString,
+              updatedSinceViewed: false
+            }
+          : e
       )
     );
   };
@@ -1181,7 +1349,7 @@ export default function App() {
     });
   }, [savedEventIds, currentUser?.id, showActionError]);
 
-  // Follow / Unfollow Handlers com UI otimista + rollback em erro do Supabase
+  // Follow / Unfollow Handlers com UI otimista + rollback em erro do Supabase + invalidação do feed
   const handleToggleFollowEntity = useCallback((id: string) => {
     const entity = entities.find((e) => e.id === id);
     const prevFollowed = Boolean(entity?.isFollowed);
@@ -1190,6 +1358,9 @@ export default function App() {
         prev.map((e) => (e.id === id ? { ...e, isFollowed: nextFollowed } : e))
       );
     };
+
+    invalidateRequestCache('events:page:');
+    setFeedSyncNonce((n) => n + 1);
 
     if (!entity || !currentUser?.id) {
       applyState(!prevFollowed);
@@ -1213,6 +1384,9 @@ export default function App() {
       );
     };
 
+    invalidateRequestCache('events:page:');
+    setFeedSyncNonce((n) => n + 1);
+
     if (!topic || !currentUser?.id) {
       applyState(!prevFollowed);
       return;
@@ -1235,6 +1409,9 @@ export default function App() {
       );
     };
 
+    invalidateRequestCache('events:page:');
+    setFeedSyncNonce((n) => n + 1);
+
     if (!source || !currentUser?.id) {
       applyState(!prevFollowed);
       return;
@@ -1248,9 +1425,12 @@ export default function App() {
     });
   }, [sources, currentUser?.id, showActionError]);
 
-  // Hide Event ("Não quero ver isso")
+  // Hide Event ("Não quero ver isso") com persistência server-side em user_hidden_events
   const handleHideEvent = useCallback((eventId: string) => {
     setHiddenEventIds((prev) => new Set([...prev, eventId]));
+    setActiveEventModal((curr) => (curr?.id === eventId ? null : curr));
+    invalidateRequestCache('events:page:');
+    void eventService.toggleHideEvent(eventId, 'hide_event');
   }, []);
 
   // Trigger simulated new events
@@ -1275,18 +1455,22 @@ export default function App() {
       }
     }
 
+    const followedTopIds = new Set<string>();
     const followedTopSlugs = new Set<string>();
     const followedTopNames = new Set<string>();
     for (const top of topics) {
       if (top.isFollowed) {
+        followedTopIds.add(top.id);
         followedTopSlugs.add(top.slug.toLowerCase());
         followedTopNames.add(top.name.toLowerCase());
       }
     }
 
+    const followedSourceIds = new Set<string>();
     const followedSourceNames = new Set<string>();
     for (const s of sources) {
       if (s.isFollowed) {
+        followedSourceIds.add(s.id);
         followedSourceNames.add(s.name.toLowerCase());
       }
     }
@@ -1294,14 +1478,51 @@ export default function App() {
     return {
       followedEntIds,
       followedEntNames,
+      followedTopIds,
       followedTopSlugs,
       followedTopNames,
+      followedSourceIds,
       followedSourceNames,
-      hasAnyFollow: followedEntIds.size > 0 || followedTopSlugs.size > 0 || followedSourceNames.size > 0
+      hasAnyFollow:
+        followedEntIds.size > 0 ||
+        followedTopIds.size > 0 ||
+        followedTopSlugs.size > 0 ||
+        followedSourceIds.size > 0 ||
+        followedSourceNames.size > 0
     };
   }, [entities, topics, sources]);
 
-  // Filtragem memoizada dos eventos com busca debounced e deduplicação por ID
+  // Destaques e assuntos da barra lateral derivados 100% de dados reais carregados
+  const liveHighlightedEntities = useMemo(() => {
+    return [...entities]
+      .sort((a, b) => (b.recentEventsCount || 0) - (a.recentEventsCount || 0))
+      .slice(0, 5);
+  }, [entities]);
+
+  const liveTrendingSubjects = useMemo(() => {
+    if (topics.length > 0) {
+      return [...topics]
+        .sort((a, b) => (b.recentEventsCount || 0) - (a.recentEventsCount || 0))
+        .slice(0, 5)
+        .map((t, idx) => ({
+          rank: idx + 1,
+          id: t.id,
+          name: t.name,
+          count: typeof t.recentEventsCount === 'number' ? t.recentEventsCount : 0
+        }));
+    }
+    const counts = new Map<string, number>();
+    for (const ev of events) {
+      const cat = (ev.category || '').trim();
+      if (cat) counts.set(cat, (counts.get(cat) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([name, count], idx) => ({ rank: idx + 1, id: name, name, count }));
+  }, [topics, events]);
+
+  // Filtragem memoizada dos eventos com respeito ao ranqueamento canônico V2.7
   const visibleEvents = useMemo(() => {
     const trimmedSearch = debouncedSearchQuery.trim().toLowerCase();
     const seenEventIds = new Set<string>();
@@ -1309,36 +1530,58 @@ export default function App() {
     return events.filter((e) => {
       if (!e?.id || seenEventIds.has(e.id)) return false;
       seenEventIds.add(e.id);
-      if (hiddenEventIds.has(e.id)) return false;
+      if (hiddenEventIds.has(e.id) || e.isHidden) return false;
 
       if (trimmedSearch.length > 0) {
         const matchesSearch =
           e.title.toLowerCase().includes(trimmedSearch) ||
           e.summary.toLowerCase().includes(trimmedSearch) ||
           e.category.toLowerCase().includes(trimmedSearch);
-        if (!matchesSearch) return false;
+        if (!matchesSearch && !e.explainability) return false;
       } else if (activeTab === 'following') {
-        if (!followedSets.hasAnyFollow) return false;
-        const matchesEntity = e.entities?.some(
-          (ent) => followedSets.followedEntIds.has(ent.id) || followedSets.followedEntNames.has(ent.name?.toLowerCase())
+        const serverFollowMatch = Boolean(
+          e.explainability?.reasons?.some(
+            (r) =>
+              r.code === 'entity_follow' ||
+              r.code === 'topic_follow' ||
+              r.code === 'source_follow' ||
+              r.code === 'followed_event_update'
+          )
         );
-        const matchesTopic = e.topics?.some(
-          (top) => followedSets.followedTopSlugs.has(top.slug?.toLowerCase()) || followedSets.followedTopNames.has(top.name?.toLowerCase())
-        );
-        const matchesSource = e.sources?.some(
-          (src) => followedSets.followedSourceNames.has(src.sourceName?.toLowerCase())
-        );
-        if (!matchesEntity && !matchesTopic && !matchesSource) return false;
+        if (!serverFollowMatch) {
+          if (!followedSets.hasAnyFollow) return false;
+          const matchesEntity = e.entities?.some(
+            (ent) =>
+              followedSets.followedEntIds.has(ent.id) ||
+              followedSets.followedEntNames.has(ent.name?.toLowerCase())
+          );
+          const matchesTopic = e.topics?.some(
+            (top) =>
+              followedSets.followedTopIds.has(top.id) ||
+              followedSets.followedTopSlugs.has(top.slug?.toLowerCase()) ||
+              followedSets.followedTopNames.has(top.name?.toLowerCase())
+          );
+          const matchesSource = e.sources?.some(
+            (src) =>
+              followedSets.followedSourceNames.has(src.sourceName?.toLowerCase())
+          );
+          if (!matchesEntity && !matchesTopic && !matchesSource) return false;
+        }
       } else if (activeTab === 'trending') {
-        if (e.relevanceScore < 90) return false;
+        if ((e.globalRelevanceScore ?? e.relevanceScore ?? 0) < 75 && !e.explainability) {
+          return false;
+        }
       } else if (activeTab === 'for-you') {
-        if (userInterests && userInterests.length > 0) {
+        const isBackendRanked = Boolean(e.explainability) || typeof e.finalFeedScore === 'number';
+        if (!isBackendRanked && userInterests && userInterests.length > 0) {
           if (!eventMatchesAnyUserTheme(e.category, e.title, e.summary, userInterests)) return false;
         }
       }
 
       if (homeCategoryFilter !== 'all') {
-        if (!eventMatchesAnyUserTheme(e.category, e.title, e.summary, [homeCategoryFilter])) return false;
+        if (!eventMatchesAnyUserTheme(e.category, e.title, e.summary, [homeCategoryFilter])) {
+          return false;
+        }
       }
 
       return true;
@@ -1569,6 +1812,8 @@ export default function App() {
                 );
               }
             }
+            invalidateRequestCache('events:page:');
+            setFeedSyncNonce((n) => n + 1);
             setOnboardingResumeState(null);
             setCurrentNav('home');
           }}
@@ -2184,7 +2429,7 @@ export default function App() {
                 onClearHistory={handleClearHistory}
                 onNavigateExplore={() => setCurrentNav('explore')}
                 onNavigateHome={() => setCurrentNav('home')}
-                onHideEvent={(id) => setHiddenEventIds((prev) => new Set(prev).add(id))}
+                onHideEvent={handleHideEvent}
                 unreadCount={unreadCount}
                 onNavigateNotifications={() => setCurrentNav('notifications')}
                 onNavigateProfile={() => setCurrentNav('profile')}
@@ -2573,14 +2818,26 @@ export default function App() {
                             />
                           </div>
                         ))}
-                        {visibleFeedLimit < verticalFeedEvents.length && (
+                        {(visibleFeedLimit < verticalFeedEvents.length || (feedHasMore && feedNextCursor)) && (
                           <div ref={feedLoadMoreRef} className="pt-2 flex justify-center">
                             <button
                               type="button"
-                              onClick={() => setVisibleFeedLimit((prev) => Math.min(prev + 12, verticalFeedEvents.length))}
-                              className="px-4 py-2 rounded-xl border border-zinc-800 bg-[#111216] hover:bg-zinc-900 text-xs font-semibold text-zinc-300 hover:text-white transition cursor-pointer"
+                              disabled={isLoadingMoreFeed}
+                              onClick={() => {
+                                if (visibleFeedLimit < verticalFeedEvents.length) {
+                                  setVisibleFeedLimit((prev) => Math.min(prev + 12, verticalFeedEvents.length));
+                                } else if (feedHasMore && feedNextCursor) {
+                                  setVisibleFeedLimit((prev) => prev + 12);
+                                  void loadCanonicalFeed(feedNextCursor);
+                                }
+                              }}
+                              className="min-h-[44px] px-4 py-2 rounded-xl border border-zinc-800 bg-[#111216] hover:bg-zinc-900 text-xs font-semibold text-zinc-300 hover:text-white transition cursor-pointer disabled:opacity-60"
                             >
-                              Carregar mais acontecimentos ({verticalFeedEvents.length - visibleFeedLimit} restantes)
+                              {isLoadingMoreFeed
+                                ? 'Carregando mais acontecimentos...'
+                                : visibleFeedLimit < verticalFeedEvents.length
+                                  ? `Carregar mais acontecimentos (${verticalFeedEvents.length - visibleFeedLimit} restantes)`
+                                  : 'Carregar mais acontecimentos'}
                             </button>
                           </div>
                         )}
@@ -2717,40 +2974,43 @@ export default function App() {
               )}
             </main>
 
-            {/* Coluna Direita Desktop (Home) */}
+            {/* Coluna Direita Desktop (Home) — 100% lastreada no catálogo e feed reais */}
             <aside className="hidden lg:block w-72 xl:w-80 border-l border-[#1a1c22] p-6 shrink-0 sticky top-0 h-screen overflow-y-auto space-y-7">
               <div className="space-y-3.5">
                 <h3 className="text-xs font-bold text-white tracking-wide">
                   Em destaque
                 </h3>
                 <div className="space-y-2.5">
-                  {HIGHLIGHTED_ENTITIES.map((ent) => (
-                    <div
-                      key={ent.id}
-                      onClick={() => {
-                        const found = entities.find((e) => e.name.toLowerCase() === ent.name.toLowerCase());
-                        if (found) setActiveEntityModal(found);
-                      }}
-                      className="flex items-center justify-between p-2.5 rounded-xl hover:bg-[#121418] transition cursor-pointer group"
-                    >
-                      <div className="flex items-center space-x-3">
-                        <div
-                          className="w-7 h-7 rounded-lg flex items-center justify-center text-xs font-bold text-white shadow-sm"
-                          style={{ backgroundColor: ent.iconColor }}
-                        >
-                          {ent.name.charAt(0)}
-                        </div>
-                        <div>
-                          <div className="text-xs font-semibold text-white group-hover:text-zinc-200">
-                            {ent.name}
+                  {liveHighlightedEntities.length === 0 ? (
+                    <p className="text-[11px] text-zinc-500">Nenhuma entidade em destaque no momento.</p>
+                  ) : (
+                    liveHighlightedEntities.map((ent) => (
+                      <div
+                        key={ent.id}
+                        onClick={() => setActiveEntityModal(ent)}
+                        className="flex items-center justify-between p-2.5 rounded-xl hover:bg-[#121418] transition cursor-pointer group"
+                      >
+                        <div className="flex items-center space-x-3 min-w-0">
+                          <div
+                            className="w-7 h-7 rounded-lg flex items-center justify-center text-xs font-bold text-white shadow-sm shrink-0"
+                            style={{ backgroundColor: ent.brandColor || '#3b82f6' }}
+                          >
+                            {ent.name.charAt(0)}
                           </div>
-                          <div className="text-[11px] text-zinc-400">
-                            +{ent.eventsToday} eventos hoje
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-white group-hover:text-zinc-200 truncate">
+                              {ent.name}
+                            </div>
+                            <div className="text-[11px] text-zinc-400">
+                              {typeof ent.recentEventsCount === 'number' && ent.recentEventsCount > 0
+                                ? `${ent.recentEventsCount} acontecimentos (30d)`
+                                : 'No radar FatosBR'}
+                            </div>
                           </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    ))
+                  )}
                 </div>
               </div>
 
@@ -2759,18 +3019,29 @@ export default function App() {
                   Assuntos em alta
                 </h3>
                 <div className="space-y-2">
-                  {TRENDING_SUBJECTS.map((item) => (
-                    <div
-                      key={item.rank}
-                      onClick={() => setSearchQuery(item.name)}
-                      className="flex items-center space-x-3.5 py-1.5 px-2 rounded-lg hover:bg-[#121418] transition cursor-pointer text-xs group"
-                    >
-                      <span className="font-mono text-zinc-400 w-4">{item.rank}</span>
-                      <span className="font-medium text-zinc-300 group-hover:text-white">
-                        {item.name}
-                      </span>
-                    </div>
-                  ))}
+                  {liveTrendingSubjects.length === 0 ? (
+                    <p className="text-[11px] text-zinc-500">Sem assuntos em alta no momento.</p>
+                  ) : (
+                    liveTrendingSubjects.map((item) => (
+                      <div
+                        key={item.id}
+                        onClick={() => setSearchQuery(item.name)}
+                        className="flex items-center justify-between gap-2 py-1.5 px-2 rounded-lg hover:bg-[#121418] transition cursor-pointer text-xs group"
+                      >
+                        <div className="flex items-center space-x-3 min-w-0">
+                          <span className="font-mono text-zinc-400 w-4 shrink-0">{item.rank}</span>
+                          <span className="font-medium text-zinc-300 group-hover:text-white truncate">
+                            {item.name}
+                          </span>
+                        </div>
+                        {item.count > 0 && (
+                          <span className="text-[10px] font-mono text-zinc-500 shrink-0">
+                            {item.count}
+                          </span>
+                        )}
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
 
@@ -2910,6 +3181,13 @@ export default function App() {
               event={activeEventModal}
               onClose={() => setActiveEventModal(null)}
               onToggleSave={handleToggleSave}
+              onOpenEntity={(ent) => setActiveEntityModal(ent)}
+              onToggleFollowEntity={handleToggleFollowEntity}
+              onToggleFollowTopic={handleToggleFollowTopic}
+              onToggleFollowSource={handleToggleFollowSource}
+              followedEntityIds={followedSets.followedEntIds}
+              followedTopicIds={followedSets.followedTopIds}
+              followedSourceIds={followedSets.followedSourceIds}
             />
           </Suspense>
         )}
@@ -2923,7 +3201,7 @@ export default function App() {
               entity={activeEntityModal}
               onClose={() => setActiveEntityModal(null)}
               allEvents={events}
-              onOpenEventDetail={(ev) => setActiveEventModal(ev)}
+              onOpenEventDetail={(ev) => handleOpenEventDetail(ev)}
               onToggleSaveEvent={handleToggleSave}
               onToggleFollow={handleToggleFollowEntity}
             />
@@ -2993,6 +3271,8 @@ export default function App() {
                   currentUser.email
                 );
               }
+              invalidateRequestCache('events:page:');
+              setFeedSyncNonce((n) => n + 1);
               setIsOnboardingOpen(false);
               setCurrentNav('home');
             }}
@@ -3017,7 +3297,7 @@ export default function App() {
             onClose={() => setIsQuickSearchOpen(false)}
             events={events}
             entities={entities}
-            onSelectEvent={(ev) => setActiveEventModal(ev)}
+            onSelectEvent={(ev) => handleOpenEventDetail(ev)}
             onSelectEntity={(ent) => setActiveEntityModal(ent)}
             onSelectCategory={(cat) => {
               setHomeCategoryFilter(cat.toLowerCase());
@@ -3036,6 +3316,8 @@ export default function App() {
             onClose={() => setIsRecalibrateModalOpen(false)}
             onSave={(newInterests) => {
               setUserInterests(newInterests);
+              invalidateRequestCache('events:page:');
+              setFeedSyncNonce((n) => n + 1);
               if (currentUser?.id) {
                 void userService.updateUserInterests(currentUser.id, newInterests);
               }

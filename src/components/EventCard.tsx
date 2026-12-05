@@ -229,19 +229,29 @@ export const EventCard: React.FC<EventCardProps> = React.memo(({
                   <span className="text-amber-300 font-semibold">Correção registrada</span>
                 </>
               )}
-              {event.editorialState === 'UPDATED' && event.whatChanged && (
+              {(event.updatedSinceViewed || event.readingState?.updatedSinceViewed) ? (
+                <>
+                  <span className="text-zinc-600 select-none">·</span>
+                  <span className="text-amber-300 font-semibold">Atualizado após leitura</span>
+                </>
+              ) : event.editorialState === 'UPDATED' && event.whatChanged ? (
                 <>
                   <span className="text-zinc-600 select-none">·</span>
                   <span className="text-emerald-300 font-semibold">Atualizado</span>
                 </>
-              )}
-              {event.personalRelevanceReason && (
+              ) : event.isViewed || event.readingState?.isViewed ? (
                 <>
                   <span className="text-zinc-600 select-none">·</span>
-                  <span className="text-zinc-300 truncate max-w-[200px]">{event.personalRelevanceReason}</span>
+                  <span className="text-zinc-500">Lido</span>
                 </>
-              )}
+              ) : null}
             </div>
+
+            {(event.explainability?.primaryReason || event.personalRelevanceReason) && (
+              <div className="text-[11px] text-zinc-300/90 font-sans truncate max-w-full">
+                {event.explainability?.primaryReason || event.personalRelevanceReason}
+              </div>
+            )}
           </div>
 
           <div className="flex items-center space-x-1 shrink-0 -mt-0.5" onClick={(e) => e.stopPropagation()}>
