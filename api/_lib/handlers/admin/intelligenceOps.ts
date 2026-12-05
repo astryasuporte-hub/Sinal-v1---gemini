@@ -19,6 +19,15 @@ import { getServerSupabase } from '../../db.js';
 import { executeSql, isPostgresConfigured, withTransaction } from '../../postgres.js';
 import { enforceRateLimit, hasTestRateLimiterStore } from '../../rateLimiter.js';
 import { runServerSideIngestion } from '../../ingestionEngine.js';
+import {
+  BenchmarkVerificationState,
+  loadVerifiedBenchmarkStatus,
+} from '../../intelligence/benchmark.js';
+import {
+  getProviderCooldownSnapshot,
+  NewsProviderHealthState,
+  NewsProviderId,
+} from '../../intelligence/providerResilience.js';
 
 export interface IntelligenceReviewItem {
   id: string;
@@ -81,15 +90,96 @@ export interface IntelligenceOpsSnapshot {
     newsapi: number;
     worldnews: number;
   };
+  providerHealth: Record<
+    NewsProviderId,
+    {
+      configured: boolean;
+      state: NewsProviderHealthState;
+      articles24h: number;
+      requests24h: number;
+      rateLimited429_24h: number;
+      failures24h: number;
+      cacheHits24h: number;
+      cooldownUntil: string | null;
+      nextAllowedAttemptAt: string | null;
+      remainingCooldownSeconds: number;
+      lastHttpStatus: number | null;
+      reason: string | null;
+    }
+  >;
+  benchmarkStatus: {
+    status: BenchmarkVerificationState;
+    executed: boolean;
+    isStale: boolean;
+    staleReasons: string[];
+    integrityChecked: {
+      datasetHashMatched: boolean | null;
+      algorithmShaMatched: boolean | null;
+    };
+    message: string;
+    executedAt: string | null;
+    algorithmVersion: string | null;
+    algorithmSha: string | null;
+    datasetVersion: string | null;
+    datasetHash: string | null;
+  };
   benchmarkSummary: {
+    status: BenchmarkVerificationState;
+    isStale: boolean;
+    executedAt: string;
+    algorithmVersion: string;
+    algorithmSha: string;
     datasetVersion: string;
+    datasetHash: string;
     totalPairs: number;
+    positivesTotal: number;
+    negativesTotal: number;
+    confusionMatrix: {
+      tp: number;
+      fp: number;
+      fn: number;
+      tn: number;
+    };
     precisionPct: number;
     recallPct: number;
     f1Pct: number;
     falseMergeRatePct: number;
+    residualDuplicatesRatePct: number;
+    ambiguousRatePct: number;
+    baselinePrecisionPct: number;
     baselineF1Pct: number;
     baselineRecallPct: number;
+    perCategory: Array<{
+      category: string;
+      total: number;
+      tp: number;
+      fp: number;
+      fn: number;
+      tn: number;
+      ambiguous: number;
+      precisionPct: number;
+      recallPct: number;
+      f1Pct: number;
+    }>;
+    errorsCount: number;
+  } | null;
+  diagnostics: {
+    entityCatalog: {
+      totalEntities: number;
+      activeEntities: number;
+      aliasesLoaded: number;
+    };
+    integrity: {
+      zeroSourceEvents: number;
+      eventsWithoutTopics: number;
+      eventsWithoutEntities: number;
+    };
+    alerts: Array<{
+      severity: 'CRITICAL' | 'WARN' | 'INFO';
+      code: string;
+      message: string;
+      recommendation: string;
+    }>;
   };
   recentRuns: Array<{
     runId: string;
@@ -139,6 +229,8 @@ let testIntelOpsDeps: {
   executeSql?: typeof executeSql;
   withTransaction?: typeof withTransaction;
   runServerSideIngestion?: typeof runServerSideIngestion;
+  loadBenchmarkStatus?: typeof loadVerifiedBenchmarkStatus;
+  getProviderCooldownSnapshot?: typeof getProviderCooldownSnapshot;
 } | null = null;
 
 export function setIntelligenceOpsTestDeps(
@@ -441,6 +533,9 @@ export default async function handler(req: any, res: any) {
     const ct = metrics?.catalogTotals || {};
     const rs = metrics?.runsSummary24h || {};
     const pu = metrics?.providerUsage24h || {};
+    const ph24 = metrics?.providerHealth24h || {};
+    const ec = metrics?.entityCatalog || {};
+    const integ = metrics?.integrityFailures || {};
 
     const totalEventsVal = Number(ct.totalEvents || 0);
     const eventsWithoutEntityVal = Number(
@@ -452,6 +547,183 @@ export default async function handler(req: any, res: any) {
           ? Number((((totalEventsVal - eventsWithoutEntityVal) / totalEventsVal) * 100).toFixed(1))
           : 0)
     );
+
+    const recentRunsList: any[] = Array.isArray(metrics?.recentRuns) ? metrics.recentRuns : [];
+    const cooldownSnap = (testIntelOpsDeps?.getProviderCooldownSnapshot || getProviderCooldownSnapshot)();
+
+    const buildProviderHealth = (
+      pid: NewsProviderId,
+      configured: boolean,
+      usageCountFallback: number
+    ) => {
+      const dbStats = ph24[pid] || {};
+      let req24 = Number(dbStats.requestsAttempted || 0);
+      let rl429 = Number(dbStats.rateLimited429Count || 0);
+      let fail24 = Number(dbStats.failuresCount || 0);
+      let cache24 = Number(dbStats.cacheHits || 0);
+      let art24 = Number(dbStats.articlesReturned ?? usageCountFallback ?? 0);
+
+      // Fallback de agregação a partir de recentRuns caso o RPC no banco ainda seja a versão V2.6.1
+      if (!ph24[pid] && recentRunsList.length > 0) {
+        const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+        for (const r of recentRunsList) {
+          const ts = Date.parse(String(r?.startedAt || ''));
+          if (Number.isFinite(ts) && ts < cutoffMs) continue;
+          const ps = r?.providerStats?.[pid];
+          if (ps && typeof ps === 'object') {
+            req24 += Number(ps.requestsAttempted || 0);
+            rl429 += Number(ps.rateLimited429Count || 0);
+            fail24 += Number(ps.failuresCount || 0);
+            cache24 += Number(ps.cacheHits || 0);
+          }
+        }
+      }
+
+      const cd = cooldownSnap[pid];
+      let state: NewsProviderHealthState = !configured ? 'UNCONFIGURED' : 'HEALTHY';
+      if (configured) {
+        if (cd?.inCooldown) {
+          state = 'COOLDOWN';
+        } else if (rl429 > 0 && art24 === 0) {
+          state = 'DEGRADED';
+        } else if (fail24 > 0 && art24 === 0) {
+          state = 'DEGRADED';
+        } else if (fail24 > 0 && req24 > 0 && fail24 >= req24) {
+          state = 'DEGRADED';
+        }
+      }
+
+      return {
+        configured,
+        state,
+        articles24h: art24,
+        requests24h: req24,
+        rateLimited429_24h: rl429,
+        failures24h: fail24,
+        cacheHits24h: cache24,
+        cooldownUntil: cd?.cooldownUntil || null,
+        nextAllowedAttemptAt: cd?.cooldownUntil || null,
+        remainingCooldownSeconds: cd?.remainingSeconds || 0,
+        lastHttpStatus: cd?.lastHttpStatus ?? null,
+        reason: cd?.reason || null,
+      };
+    };
+
+    const providerHealth = {
+      gnews: buildProviderHealth('gnews', Boolean(keys.GNEWS), Number(pu.gnews || 0)),
+      newsapi: buildProviderHealth('newsapi', Boolean(keys.NEWSAPI), Number(pu.newsapi || 0)),
+      worldnews: buildProviderHealth('worldnews', Boolean(keys.WORLD_NEWS), Number(pu.worldnews || 0)),
+    };
+
+    const loadBenchFn = testIntelOpsDeps?.loadBenchmarkStatus || loadVerifiedBenchmarkStatus;
+    const bench = loadBenchFn();
+
+    const benchmarkStatus = {
+      status: bench.status,
+      executed: bench.executed,
+      isStale: bench.isStale,
+      staleReasons: bench.staleReasons,
+      integrityChecked: bench.integrityChecked,
+      message: bench.message,
+      executedAt: bench.artifact?.executedAt || null,
+      algorithmVersion: bench.artifact?.algorithmVersion || null,
+      algorithmSha: bench.artifact?.algorithmSha || null,
+      datasetVersion: bench.artifact?.datasetVersion || null,
+      datasetHash: bench.artifact?.datasetHash || null,
+    };
+
+    const benchmarkSummary =
+      bench.executed && bench.artifact
+        ? {
+            status: bench.status,
+            isStale: bench.isStale,
+            executedAt: bench.artifact.executedAt,
+            algorithmVersion: bench.artifact.algorithmVersion,
+            algorithmSha: bench.artifact.algorithmSha,
+            datasetVersion: bench.artifact.datasetVersion,
+            datasetHash: bench.artifact.datasetHash,
+            totalPairs: bench.artifact.totalPairs,
+            positivesTotal: bench.artifact.positivesTotal,
+            negativesTotal: bench.artifact.negativesTotal,
+            confusionMatrix: bench.artifact.confusionMatrix,
+            precisionPct: bench.artifact.precisionPct,
+            recallPct: bench.artifact.recallPct,
+            f1Pct: bench.artifact.f1Pct,
+            falseMergeRatePct: bench.artifact.falseMergeRatePct,
+            residualDuplicatesRatePct: bench.artifact.residualDuplicatesRatePct,
+            ambiguousRatePct: bench.artifact.ambiguousRatePct,
+            baselinePrecisionPct: bench.artifact.baselinePrecisionPct,
+            baselineF1Pct: bench.artifact.baselineF1Pct,
+            baselineRecallPct: bench.artifact.baselineRecallPct,
+            perCategory: bench.artifact.perCategory,
+            errorsCount: Array.isArray(bench.artifact.errors) ? bench.artifact.errors.length : 0,
+          }
+        : null;
+
+    const zeroSourceEvents = Number(integ.zeroSourceEvents ?? ct.zeroSourceEvents ?? 0);
+    const eventsWithoutTopics = Number(integ.eventsWithoutTopics ?? 0);
+    const alerts: IntelligenceOpsSnapshot['diagnostics']['alerts'] = [];
+
+    for (const [pid, ph] of Object.entries(providerHealth)) {
+      if (ph.state === 'COOLDOWN') {
+        alerts.push({
+          severity: 'WARN',
+          code: `PROVIDER_COOLDOWN_${pid.toUpperCase()}`,
+          message: `Provedor ${pid} em cooldown temporário após HTTP 429 (${ph.remainingCooldownSeconds}s restantes).`,
+          recommendation: 'O pipeline preserva a cota automaticamente e utiliza os demais provedores como fallback.',
+        });
+      } else if (ph.state === 'DEGRADED') {
+        alerts.push({
+          severity: 'WARN',
+          code: `PROVIDER_DEGRADED_${pid.toUpperCase()}`,
+          message: `Provedor ${pid} apresentou falhas recentes sem retorno de matérias nas últimas 24h.`,
+          recommendation: 'Verifique cota diária ou latência do provedor externo.',
+        });
+      }
+    }
+
+    if (bench.status === 'NOT_EXECUTED') {
+      alerts.push({
+        severity: 'WARN',
+        code: 'BENCHMARK_NOT_EXECUTED',
+        message: 'Nenhum artefato verificado de benchmark supervisionado encontrado.',
+        recommendation: 'Execute `npx tsx scripts/run-intelligence-benchmark.ts` para gerar evidência auditável.',
+      });
+    } else if (bench.status === 'STALE') {
+      alerts.push({
+        severity: 'WARN',
+        code: 'BENCHMARK_STALE',
+        message: `Artefato de benchmark desatualizado (${bench.staleReasons.join(', ')}).`,
+        recommendation: 'Reexecute o script de benchmark para sincronizar hashes do algoritmo e dataset.',
+      });
+    }
+
+    if (totalEventsVal > 0 && entityCoverageVal < 25) {
+      alerts.push({
+        severity: 'INFO',
+        code: 'LOW_ENTITY_COVERAGE',
+        message: `Cobertura histórica de entidades em ${entityCoverageVal}% (${eventsWithoutEntityVal} eventos sem vínculo).`,
+        recommendation: 'Execute backfill controlado de entidades em lote sem criar novas entidades sintéticas.',
+      });
+    }
+
+    if (zeroSourceEvents > 0) {
+      alerts.push({
+        severity: 'WARN',
+        code: 'INTEGRITY_ZERO_SOURCE_EVENTS',
+        message: `${zeroSourceEvents} acontecimento(s) sem vínculo em public.event_articles detectado(s).`,
+        recommendation: 'Inspecione o catálogo histórico e mantenha o guard anti-zero-fonte ativo.',
+      });
+    }
+
+    if (Number(rs.failureRate24h || 0) >= 25) {
+      alerts.push({
+        severity: 'CRITICAL',
+        code: 'HIGH_FAILURE_RATE_24H',
+        message: `Taxa de falha do pipeline nas últimas 24h atingiu ${Number(rs.failureRate24h)}%.`,
+        recommendation: 'Verifique logs de execuções recentes e disponibilidade do PostgreSQL/provedores.',
+      });
+    }
 
     const snapshot: IntelligenceOpsSnapshot = {
       generatedAt: new Date().toISOString(),
@@ -466,9 +738,9 @@ export default async function handler(req: any, res: any) {
         totalEvents: totalEventsVal,
         totalArticles: Number(ct.totalArticles || 0),
         eventsLast24h: Number(ct.eventsLast24h || 0),
-        zeroSourceEvents: Number(ct.zeroSourceEvents || 0),
+        zeroSourceEvents,
         multiSourceEvents: Number(ct.multiSourceEvents || 0),
-        eventsWithArticlesCount: Number(ct.eventsWithArticlesCount ?? Math.max(0, totalEventsVal - Number(ct.zeroSourceEvents || 0))),
+        eventsWithArticlesCount: Number(ct.eventsWithArticlesCount ?? Math.max(0, totalEventsVal - zeroSourceEvents)),
         avgSourcesPerEvent: Number(ct.avgSourcesPerEvent || 0),
         totalEntityLinks: Number(ct.totalEntityLinks || 0),
         eventsWithoutEntityLinks: eventsWithoutEntityVal,
@@ -497,17 +769,23 @@ export default async function handler(req: any, res: any) {
         newsapi: Number(pu.newsapi || 0),
         worldnews: Number(pu.worldnews || 0),
       },
-      benchmarkSummary: {
-        datasetVersion: 'V2.6.1',
-        totalPairs: 50,
-        precisionPct: 100,
-        recallPct: 95.45,
-        f1Pct: 97.67,
-        falseMergeRatePct: 0,
-        baselineF1Pct: 51.61,
-        baselineRecallPct: 36.36,
+      providerHealth,
+      benchmarkStatus,
+      benchmarkSummary,
+      diagnostics: {
+        entityCatalog: {
+          totalEntities: Number(ec.totalEntities || 0),
+          activeEntities: Number(ec.activeEntities || 0),
+          aliasesLoaded: Number(ec.aliasesLoaded || 0),
+        },
+        integrity: {
+          zeroSourceEvents,
+          eventsWithoutTopics,
+          eventsWithoutEntities: eventsWithoutEntityVal,
+        },
+        alerts,
       },
-      recentRuns: Array.isArray(metrics?.recentRuns) ? metrics.recentRuns : [],
+      recentRuns: recentRunsList,
       pendingReviews: Array.isArray(metrics?.pendingReviews) ? metrics.pendingReviews : [],
       recentAudits: Array.isArray(metrics?.recentAudits) ? metrics.recentAudits : [],
     };

@@ -1768,14 +1768,30 @@ export interface IntelligenceDryRunResultDto {
   comparisonsAvoided?: number;
   clusteringDurationMs?: number;
   durationMs: number;
-  providers?: Record<string, { configured: boolean; count: number; error?: string }>;
+  providers?: Record<string, { configured: boolean; count: number; state?: string; rateLimited429Count?: number; error?: string }>;
   dryRunPreview?: {
     wouldCreateEvents: number;
     wouldUpdateEvents: number;
-    wouldKeepUnchanged: number;
+    wouldAttachOnlyEvents?: number;
+    wouldLeaveUnchanged?: number;
+    wouldKeepUnchanged?: number;
     wouldQueueAmbiguous: number;
     wouldLinkEntities: number;
-    decisions: Array<{
+    wouldNotifyCount?: number;
+    predictedAvgSourcesPerEvent?: number;
+    clusters?: Array<{
+      title: string;
+      action: 'CREATE' | 'UPDATE' | 'ATTACH_NON_MATERIAL' | 'UNCHANGED';
+      editorialState: string;
+      sourceDiversityCount: number;
+      articleCount: number;
+      relevanceScore: number;
+      confidenceScore: number;
+      hasMaterialChange: boolean;
+      whatChanged: string | null;
+      entityIdsCount: number;
+    }>;
+    decisions?: Array<{
       clusterKey: string;
       action: 'CREATE_EVENT' | 'UPDATE_EVENT' | 'UNCHANGED';
       matchedEventId?: string | null;
@@ -1788,6 +1804,21 @@ export interface IntelligenceDryRunResultDto {
     }>;
   };
   error?: string;
+}
+
+export interface ProviderHealthItemDto {
+  configured: boolean;
+  state: 'HEALTHY' | 'COOLDOWN' | 'DEGRADED' | 'UNCONFIGURED';
+  articles24h: number;
+  requests24h: number;
+  rateLimited429_24h: number;
+  failures24h: number;
+  cacheHits24h: number;
+  cooldownUntil: string | null;
+  nextAllowedAttemptAt: string | null;
+  remainingCooldownSeconds: number;
+  lastHttpStatus: number | null;
+  reason: string | null;
 }
 
 export interface IntelligenceOpsSnapshotDto {
@@ -1834,15 +1865,72 @@ export interface IntelligenceOpsSnapshotDto {
     newsapi: number;
     worldnews: number;
   };
+  providerHealth?: {
+    gnews: ProviderHealthItemDto;
+    newsapi: ProviderHealthItemDto;
+    worldnews: ProviderHealthItemDto;
+  };
+  benchmarkStatus?: {
+    status: 'VERIFIED' | 'STALE' | 'NOT_EXECUTED';
+    executed: boolean;
+    isStale: boolean;
+    staleReasons: string[];
+    integrityChecked: {
+      datasetHashMatched: boolean | null;
+      algorithmShaMatched: boolean | null;
+    };
+    message: string;
+    executedAt: string | null;
+    algorithmVersion: string | null;
+    algorithmSha: string | null;
+    datasetVersion: string | null;
+    datasetHash: string | null;
+  };
   benchmarkSummary?: {
+    status?: 'VERIFIED' | 'STALE' | 'NOT_EXECUTED';
+    isStale?: boolean;
+    executedAt?: string;
+    algorithmVersion?: string;
+    algorithmSha?: string;
     datasetVersion: string;
+    datasetHash?: string;
     totalPairs: number;
+    positivesTotal?: number;
+    negativesTotal?: number;
+    confusionMatrix?: {
+      tp: number;
+      fp: number;
+      fn: number;
+      tn: number;
+    };
     precisionPct: number;
     recallPct: number;
     f1Pct: number;
     falseMergeRatePct: number;
+    residualDuplicatesRatePct?: number;
+    ambiguousRatePct?: number;
+    baselinePrecisionPct?: number;
     baselineF1Pct: number;
     baselineRecallPct: number;
+    errorsCount?: number;
+  } | null;
+  diagnostics?: {
+    entityCatalog: {
+      totalEntities: number;
+      activeEntities: number;
+      aliasesLoaded: number;
+    };
+    integrity: {
+      zeroSourceEvents: number;
+      eventsWithoutTopics: number;
+      eventsWithoutEntities: number;
+    };
+    alerts: Array<{
+      severity: 'CRITICAL' | 'WARN' | 'INFO';
+      code: string;
+      message: string;
+      recommendation: string;
+    }>;
   };
   recentRuns: Array<{
     runId: string;

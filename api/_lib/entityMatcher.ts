@@ -2,15 +2,16 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * FatosBR V2.4.1 — Motor Determinístico de Matching de Entidades Reais
+ * FatosBR V2.6.1.1 — Motor Determinístico de Matching de Entidades Reais
  *
  * Regras estritas:
- * 1. Vincula acontecimentos APENAS a entidades reais já registradas em public.entities
+ * 1. Vincula acontecimentos APENAS a entidades ativas já registradas em public.entities
  *    (e seus aliases oficiais em public.entity_aliases). Nunca inventa novas entidades.
  * 2. Correspondência por fronteiras de palavra/token após normalização unicode,
- *    com proteção contra falsos positivos em siglas curtas (<= 3 chars exigem caixa alta).
- * 3. Persistência idempotente em public.event_entities (ON CONFLICT DO NOTHING)
- *    e backfill incremental seguro por lotes.
+ *    com proteção contra falsos positivos em siglas curtas (<= 3 chars exigem caixa alta)
+ *    e nomes próprios homônimos de palavras comuns ("Meta", "Vale", "Azul", "Vivo", "Casa").
+ * 3. Diagnóstico completo de catálogo, termos descartados e erros (sem swallows silenciosos).
+ * 4. Persistência idempotente em lote em public.event_entities (1 query multi-row + ON CONFLICT DO NOTHING).
  */
 
 export interface EntityCatalogEntry {
@@ -18,30 +19,68 @@ export interface EntityCatalogEntry {
   name: string;
   slug?: string | null;
   type?: string | null;
+  isActive?: boolean;
   aliases?: string[];
+}
+
+export interface EntityCatalogDiagnostics {
+  catalogTotalEntities: number;
+  activeEntities: number;
+  inactiveEntities: number;
+  aliasesTablePresent: boolean;
+  aliasesLoaded: number;
+  entitiesWithAliases: number;
+  distributionByType: Record<string, number>;
+  compiledMatchersCount: number;
+  discardedTerms: Array<{ entityName: string; term: string; reason: string }>;
+  errors: string[];
+}
+
+export interface CompiledEntityPattern {
+  normalizedTerm: string;
+  originalTerm: string;
+  requireCaseSensitive: boolean;
+  regex: RegExp;
+  ambiguousKey?: string;
 }
 
 export interface CompiledEntityMatcher {
   entityId: string;
   name: string;
-  patterns: Array<{
-    normalizedTerm: string;
-    originalTerm: string;
-    requireCaseSensitive: boolean;
-    regex: RegExp;
-  }>;
+  patterns: CompiledEntityPattern[];
 }
 
 const STOPWORD_ALIASES = new Set([
   'para', 'como', 'mais', 'sobre', 'entre', 'apos', 'antes', 'contra',
   'brasil', 'governo', 'estado', 'mercado', 'grupo', 'banco', 'rede', 'nova', 'novo',
+  'nacional', 'federal', 'publico', 'publica', 'social', 'sistema', 'holding',
+]);
+
+const SHORT_PT_FUNCTION_WORDS = new Set([
+  'com', 'sem', 'por', 'dos', 'das', 'nos', 'nas', 'seu', 'sua', 'uma', 'uns',
+  'ate', 'nao', 'sim', 'dia', 'ano', 'mes', 'vez', 'lei', 'ato', 'uso', 'fim',
+  'sul', 'luz', 'voz', 'paz', 'mas', 'nem', 'que', 'ser', 'ter', 'ver', 'aos',
+  'num', 'ele', 'ela', 'sao', 'foi', 'era', 'tem', 'sob', 'pra', 'pro',
+]);
+
+const AMBIGUOUS_SHORT_PROPER_NOUNS = new Set([
+  'gol', 'via', 'oi', 'tim', 'rio', 'mar', 'sol', 'lar',
 ]);
 
 const AMBIGUOUS_COMMON_WORD_PROPER_NOUNS = new Set([
-  'vale', 'azul', 'vivo', 'brava', 'aura', 'soma', 'casa',
+  'vale', 'azul', 'vivo', 'brava', 'aura', 'soma', 'casa', 'meta', 'rede', 'tempo', 'banco', 'gol', 'via',
 ]);
 
-const LEGAL_SUFFIX_REGEX = /(?:^|\s)(s\.?a\.?|ltda\.?|inc\.?|corp\.?|llc|plc|s\/a)(?=\s|$|[.,;:])/gi;
+const AMBIGUOUS_COLLOCATION_EXCLUSIONS: Record<string, RegExp> = {
+  meta: /\bmeta\s+(?:fiscal|de\s+inflacao|inflacionaria|ambiental|climatica|anual|de\s+crescimento|para\s+20\d{2}|do\s+governo|primaria)\b/i,
+  vale: /\bvale[-\s]+(?:transporte|refeicao|alimentacao|presente|cultura|gas|pedagio|pena)\b/i,
+  azul: /\b(?:cor|tom|ceu|caneta)\s+azul\b|\bazul[-\s]+(?:celeste|marinho|claro|escuro|turquesa)\b/i,
+  vivo: /\b(?:ao|em)\s+vivo\b/i,
+  casa: /\bcasa\s+(?:branca|civil|propria|popular|legislativa|das\s+leis)\b/i,
+  gol: /\b(?:marcou|fez|sofreu|goleiro|placar|jogo|partida|campeonato|tempo|chute)\b/i,
+};
+
+const LEGAL_SUFFIX_REGEX = /(?:^|\s)(s\.?a\.?|ltda\.?|inc\.?|corp\.?|llc|plc|s\/a|holdings?|platforms?)(?=\s|$|[.,;:])/gi;
 
 function stripLegalSuffixes(raw: string): string {
   return String(raw || '')
@@ -69,6 +108,7 @@ function isSafeDerivedCandidate(rawTerm: string): boolean {
   const clean = String(rawTerm || '').trim();
   if (!clean) return false;
   const norm = normalizeEntityText(clean);
+  if (!norm || STOPWORD_ALIASES.has(norm)) return false;
   if (norm.length >= 4) return true;
   return /^[A-Z0-9]{2,5}$/.test(clean);
 }
@@ -90,7 +130,7 @@ function deriveCandidateTerms(entry: EntityCatalogEntry): Array<{ original: stri
 
   addTerm(entry.name);
 
-  // Variação segura sem sufixo societário (ex: "Petrobras S.A." -> "Petrobras", "B3 S.A." -> "B3")
+  // Variação segura sem sufixo societário (ex: "Petrobras S.A." -> "Petrobras", "Meta Platforms" -> "Meta")
   const strippedLegal = stripLegalSuffixes(entry.name);
   if (strippedLegal && strippedLegal !== entry.name && isSafeDerivedCandidate(strippedLegal)) {
     addTerm(strippedLegal);
@@ -109,8 +149,38 @@ function deriveCandidateTerms(entry: EntityCatalogEntry): Array<{ original: stri
     }
   }
 
+  // Sufixo institucional PT-BR ("Banco Central do Brasil" -> "Banco Central") somente se restar >= 2 tokens e >= 8 chars
+  const baseForInst = stripLegalSuffixes(withoutParens || entry.name);
+  const withoutDoBrasil = baseForInst
+    .replace(/\s+(?:do\s+brasil|da\s+republica)\s*$/i, '')
+    .trim();
+  if (
+    withoutDoBrasil &&
+    withoutDoBrasil !== baseForInst &&
+    normalizeEntityText(withoutDoBrasil).split(' ').length >= 2 &&
+    normalizeEntityText(withoutDoBrasil).length >= 8 &&
+    isSafeDerivedCandidate(withoutDoBrasil)
+  ) {
+    addTerm(withoutDoBrasil);
+  }
+
+  // Separadores compostos oficiais ("Petróleo Brasileiro S.A. - Petrobras" ou "Alphabet / Google")
+  const segments = String(withoutParens || entry.name)
+    .split(/\s+[-\/]\s+/)
+    .map((s) => stripLegalSuffixes(s))
+    .filter(Boolean);
+  if (segments.length > 1) {
+    for (const seg of segments) {
+      if (isSafeDerivedCandidate(seg) && normalizeEntityText(seg).length >= 5) {
+        addTerm(seg);
+      } else if (/^[A-Z0-9]{2,5}$/.test(seg)) {
+        addTerm(seg);
+      }
+    }
+  }
+
   // Conteúdo entre parênteses como sigla explícita no nome oficial (ex: "Banco Central (BC)" -> "BC")
-  const parenMatches = String(entry.name || '').match(/\(([A-Za-z0-9À-ÿ.\-\s]{2,20})\)/g) || [];
+  const parenMatches = String(entry.name || '').match(/\(([A-Za-z0-9À-ÿ.\-\s]{2,24})\)/g) || [];
   for (const m of parenMatches) {
     addTerm(m.slice(1, -1));
   }
@@ -122,38 +192,58 @@ function deriveCandidateTerms(entry: EntityCatalogEntry): Array<{ original: stri
   return terms;
 }
 
-export function compileEntityMatchers(catalog: EntityCatalogEntry[]): CompiledEntityMatcher[] {
+export function compileEntityMatchersWithDiagnostics(catalog: EntityCatalogEntry[]): {
+  matchers: CompiledEntityMatcher[];
+  discardedTerms: Array<{ entityName: string; term: string; reason: string }>;
+} {
   const matchers: CompiledEntityMatcher[] = [];
+  const discardedTerms: Array<{ entityName: string; term: string; reason: string }> = [];
 
   for (const entry of catalog) {
     if (!entry?.id || !entry?.name) continue;
+    if (entry.isActive === false) continue;
+
     const terms = deriveCandidateTerms(entry);
-    const patterns: CompiledEntityMatcher['patterns'] = [];
+    const patterns: CompiledEntityPattern[] = [];
 
     for (const term of terms) {
       const tokens = term.normalized.split(' ').filter(Boolean);
       const trimmedOrig = term.original.trim();
-      // Termos curtos (1 token com <= 3 chars) exigem correspondência case-sensitive no texto original (siglas como STF, BC, B3)
       const isShortSingleToken = tokens.length === 1 && term.normalized.length <= 3;
       const isAcronymOriginal = /^[A-Z0-9]{2,5}$/.test(trimmedOrig);
       const isAmbiguousProperNoun =
         tokens.length === 1 && AMBIGUOUS_COMMON_WORD_PROPER_NOUNS.has(term.normalized);
 
-      if (isShortSingleToken && !isAcronymOriginal) {
-        // Evita falsos positivos com termos curtos genéricos em minúsculo (ex: "gol", "via", "oi")
-        continue;
-      }
-
-      if (isShortSingleToken && isAcronymOriginal) {
-        const escapedOrig = escapeRegExp(trimmedOrig);
+      if (isShortSingleToken) {
+        if (SHORT_PT_FUNCTION_WORDS.has(term.normalized)) {
+          discardedTerms.push({
+            entityName: entry.name,
+            term: trimmedOrig,
+            reason: 'SHORT_PT_FUNCTION_WORD',
+          });
+          continue;
+        }
+        if (AMBIGUOUS_SHORT_PROPER_NOUNS.has(term.normalized) && !isAcronymOriginal) {
+          discardedTerms.push({
+            entityName: entry.name,
+            term: trimmedOrig,
+            reason: 'AMBIGUOUS_SHORT_LOWERCASE',
+          });
+          continue;
+        }
+        // Sigla curta válida (mesmo se salva em minúscula no alias, ex: "bc", "stf", "b3"):
+        // compila estritamente como sigla em CAIXA ALTA para evitar falso positivo em texto comum.
+        const upperAcronym = isAcronymOriginal ? trimmedOrig : trimmedOrig.toUpperCase();
+        const escapedUpper = escapeRegExp(upperAcronym);
         patterns.push({
           normalizedTerm: term.normalized,
-          originalTerm: trimmedOrig,
+          originalTerm: upperAcronym,
           requireCaseSensitive: true,
-          regex: new RegExp(`(^|[^A-Za-z0-9À-ÿ])${escapedOrig}($|[^A-Za-z0-9À-ÿ])`),
+          ambiguousKey: AMBIGUOUS_SHORT_PROPER_NOUNS.has(term.normalized) ? term.normalized : undefined,
+          regex: new RegExp(`(^|[^A-Za-z0-9À-ÿ])${escapedUpper}($|[^A-Za-z0-9À-ÿ])`),
         });
       } else if (isAmbiguousProperNoun) {
-        // Nomes próprios idênticos a palavras comuns em português (ex: "Vale" vs "vale-transporte") exigem inicial maiúscula
+        // Nomes próprios homônimos (ex: "Vale", "Meta", "Azul", "Vivo", "Casa") exigem inicial maiúscula
         const capForm = trimmedOrig.charAt(0).toUpperCase() + trimmedOrig.slice(1).toLowerCase();
         const upperForm = trimmedOrig.toUpperCase();
         const variants = Array.from(new Set([trimmedOrig, capForm, upperForm])).map(escapeRegExp);
@@ -161,6 +251,7 @@ export function compileEntityMatchers(catalog: EntityCatalogEntry[]): CompiledEn
           normalizedTerm: term.normalized,
           originalTerm: trimmedOrig,
           requireCaseSensitive: true,
+          ambiguousKey: term.normalized,
           regex: new RegExp(`(^|[^A-Za-z0-9À-ÿ])(?:${variants.join('|')})($|[^A-Za-z0-9À-ÿ])`),
         });
       } else {
@@ -180,10 +271,20 @@ export function compileEntityMatchers(catalog: EntityCatalogEntry[]): CompiledEn
         name: entry.name,
         patterns,
       });
+    } else {
+      discardedTerms.push({
+        entityName: entry.name,
+        term: entry.name,
+        reason: 'NO_VALID_PATTERNS_COMPILED',
+      });
     }
   }
 
-  return matchers;
+  return { matchers, discardedTerms };
+}
+
+export function compileEntityMatchers(catalog: EntityCatalogEntry[]): CompiledEntityMatcher[] {
+  return compileEntityMatchersWithDiagnostics(catalog).matchers;
 }
 
 export function matchCompiledEntities(
@@ -199,6 +300,12 @@ export function matchCompiledEntities(
     for (const p of matcher.patterns) {
       if (p.requireCaseSensitive) {
         if (p.regex.test(original)) {
+          if (p.ambiguousKey) {
+            const exclusionRe = AMBIGUOUS_COLLOCATION_EXCLUSIONS[p.ambiguousKey];
+            if (exclusionRe && exclusionRe.test(normalizeEntityText(original))) {
+              continue;
+            }
+          }
           matchedIds.push(matcher.entityId);
           break;
         }
@@ -220,21 +327,58 @@ export function matchEntitiesInText(rawText: string, catalog: EntityCatalogEntry
 
 export type SqlQueryExecutor = (sql: string, params?: any[]) => Promise<{ rows: any[] }>;
 
-export async function loadActiveEntityCatalog(
+export async function loadActiveEntityCatalogWithDiagnostics(
   queryFn: SqlQueryExecutor
-): Promise<EntityCatalogEntry[]> {
+): Promise<{
+  catalog: EntityCatalogEntry[];
+  diagnostics: EntityCatalogDiagnostics;
+}> {
+  const diagnostics: EntityCatalogDiagnostics = {
+    catalogTotalEntities: 0,
+    activeEntities: 0,
+    inactiveEntities: 0,
+    aliasesTablePresent: false,
+    aliasesLoaded: 0,
+    entitiesWithAliases: 0,
+    distributionByType: {},
+    compiledMatchersCount: 0,
+    discardedTerms: [],
+    errors: [],
+  };
+
   let entitiesRows: any[] = [];
   try {
-    const res = await queryFn(`SELECT id, name, slug, type FROM public.entities ORDER BY name ASC`);
+    const res = await queryFn(
+      `SELECT id, name, slug, type, COALESCE(is_active, TRUE) AS is_active
+         FROM public.entities
+        ORDER BY name ASC`
+    );
     entitiesRows = res.rows || [];
-  } catch {
-    return [];
+  } catch (err: any) {
+    // Fallback somente se a coluna is_active ainda não existir em esquema legado
+    if (err?.code === '42703' || /is_active/i.test(String(err?.message || ''))) {
+      try {
+        const legacyRes = await queryFn(
+          `SELECT id, name, slug, type FROM public.entities ORDER BY name ASC`
+        );
+        entitiesRows = (legacyRes.rows || []).map((r) => ({ ...r, is_active: true }));
+      } catch (legacyErr: any) {
+        diagnostics.errors.push(`ENTITIES_LOAD_FAILED: ${legacyErr?.message || String(legacyErr)}`);
+        return { catalog: [], diagnostics };
+      }
+    } else {
+      diagnostics.errors.push(`ENTITIES_LOAD_FAILED: ${err?.message || String(err)}`);
+      return { catalog: [], diagnostics };
+    }
   }
+
+  diagnostics.catalogTotalEntities = entitiesRows.length;
 
   const aliasesByEntity = new Map<string, string[]>();
   try {
     const regCheck = await queryFn(`SELECT to_regclass('public.entity_aliases') AS reg`);
-    const hasTable = regCheck.rows?.[0] ? Boolean(regCheck.rows[0].reg) : true;
+    const hasTable = regCheck.rows?.[0] ? Boolean(regCheck.rows[0].reg) : false;
+    diagnostics.aliasesTablePresent = hasTable;
     if (hasTable) {
       const aliasRes = await queryFn(`SELECT entity_id, alias FROM public.entity_aliases`);
       for (const row of aliasRes.rows || []) {
@@ -244,24 +388,45 @@ export async function loadActiveEntityCatalog(
         const list = aliasesByEntity.get(eid) || [];
         list.push(alias);
         aliasesByEntity.set(eid, list);
+        diagnostics.aliasesLoaded++;
       }
     }
-  } catch {
-    // Tabela entity_aliases pode ainda não existir antes da migração V2.4.1
+  } catch (aliasErr: any) {
+    diagnostics.errors.push(`ENTITY_ALIASES_LOAD_FAILED: ${aliasErr?.message || String(aliasErr)}`);
   }
 
-  return entitiesRows
-    .filter((r) => r?.id && r?.name)
-    .map((r) => {
-      const id = String(r.id);
-      return {
-        id,
-        name: String(r.name),
-        slug: r.slug ? String(r.slug) : null,
-        type: r.type ? String(r.type) : null,
-        aliases: aliasesByEntity.get(id) || [],
-      };
-    });
+  const activeRows = entitiesRows.filter((r) => r?.id && r?.name && r.is_active !== false);
+  diagnostics.activeEntities = activeRows.length;
+  diagnostics.inactiveEntities = Math.max(0, entitiesRows.length - activeRows.length);
+
+  const catalog: EntityCatalogEntry[] = activeRows.map((r) => {
+    const id = String(r.id);
+    const aliases = aliasesByEntity.get(id) || [];
+    if (aliases.length > 0) diagnostics.entitiesWithAliases++;
+    const typeKey = String(r.type || 'unknown').toLowerCase();
+    diagnostics.distributionByType[typeKey] = (diagnostics.distributionByType[typeKey] || 0) + 1;
+    return {
+      id,
+      name: String(r.name),
+      slug: r.slug ? String(r.slug) : null,
+      type: r.type ? String(r.type) : null,
+      isActive: true,
+      aliases,
+    };
+  });
+
+  const compiled = compileEntityMatchersWithDiagnostics(catalog);
+  diagnostics.compiledMatchersCount = compiled.matchers.length;
+  diagnostics.discardedTerms = compiled.discardedTerms.slice(0, 40);
+
+  return { catalog, diagnostics };
+}
+
+export async function loadActiveEntityCatalog(
+  queryFn: SqlQueryExecutor
+): Promise<EntityCatalogEntry[]> {
+  const { catalog } = await loadActiveEntityCatalogWithDiagnostics(queryFn);
+  return catalog;
 }
 
 export async function linkEventEntities(
@@ -270,18 +435,22 @@ export async function linkEventEntities(
   entityIds: string[]
 ): Promise<number> {
   if (!eventId || entityIds.length === 0) return 0;
+  const uniqueIds = Array.from(new Set(entityIds.map((id) => String(id).trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return 0;
+
   let inserted = 0;
-  for (const entityId of Array.from(new Set(entityIds))) {
+  const chunkSize = 100;
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize);
+    const placeholders = chunk.map((_, idx) => `($1, $${idx + 2})`).join(', ');
     const res = await queryFn(
       `INSERT INTO public.event_entities (event_id, entity_id)
-       VALUES ($1, $2)
+       VALUES ${placeholders}
        ON CONFLICT (event_id, entity_id) DO NOTHING
        RETURNING entity_id`,
-      [eventId, entityId]
+      [eventId, ...chunk]
     );
-    if (res.rows && res.rows.length > 0) {
-      inserted++;
-    }
+    inserted += (res.rows || []).length;
   }
   return inserted;
 }
@@ -305,14 +474,17 @@ export async function backfillEventEntities(options: {
   linksPlanned: number;
   dryRun: boolean;
   matchesPreview: BackfillMatchPreview[];
+  diagnostics: EntityCatalogDiagnostics;
+  errors: string[];
 }> {
   const dryRun = options.dryRun !== false;
   const batchSize = Math.max(1, Math.min(200, Number(options.batchSize ?? 50)));
   const maxEvents = Math.max(1, Math.min(5000, Number(options.limit ?? 500)));
   const onlyMissing = options.onlyMissing !== false;
 
-  const catalog = await loadActiveEntityCatalog(options.queryFn);
-  const matchers = compileEntityMatchers(catalog);
+  const { catalog, diagnostics } = await loadActiveEntityCatalogWithDiagnostics(options.queryFn);
+  const compiled = compileEntityMatchersWithDiagnostics(catalog);
+  const matchers = compiled.matchers;
 
   let scanned = 0;
   let eventsWithMatches = 0;
@@ -321,6 +493,7 @@ export async function backfillEventEntities(options: {
   let offset = 0;
   let unmatchedSkipped = 0;
   const matchesPreview: BackfillMatchPreview[] = [];
+  const errors: string[] = [...diagnostics.errors];
 
   if (matchers.length === 0) {
     return {
@@ -330,6 +503,8 @@ export async function backfillEventEntities(options: {
       linksPlanned: 0,
       dryRun,
       matchesPreview,
+      diagnostics,
+      errors,
     };
   }
 
@@ -368,8 +543,8 @@ export async function backfillEventEntities(options: {
         if (ar.description) list.push(String(ar.description));
         articleTextsByEvent.set(ar.event_id, list);
       }
-    } catch {
-      // Ambientes sem event_articles/articles seguem apenas com campos do acontecimento
+    } catch (artErr: any) {
+      errors.push(`BACKFILL_ARTICLES_FETCH_WARN: ${artErr?.message || String(artErr)}`);
     }
 
     for (const ev of rows) {
@@ -391,9 +566,14 @@ export async function backfillEventEntities(options: {
           });
         }
         if (!dryRun) {
-          const added = await linkEventEntities(options.queryFn, eventId, matched);
-          linksInserted += added;
-          if (added === 0 && onlyMissing) unmatchedSkipped++;
+          try {
+            const added = await linkEventEntities(options.queryFn, eventId, matched);
+            linksInserted += added;
+            if (added === 0 && onlyMissing) unmatchedSkipped++;
+          } catch (linkErr: any) {
+            errors.push(`BACKFILL_LINK_ERROR (${eventId}): ${linkErr?.message || String(linkErr)}`);
+            if (onlyMissing) unmatchedSkipped++;
+          }
         }
       } else if (!dryRun && onlyMissing) {
         unmatchedSkipped++;
@@ -404,5 +584,14 @@ export async function backfillEventEntities(options: {
     if (rows.length < fetchLimit) break;
   }
 
-  return { scanned, eventsWithMatches, linksInserted, linksPlanned, dryRun, matchesPreview };
+  return {
+    scanned,
+    eventsWithMatches,
+    linksInserted,
+    linksPlanned,
+    dryRun,
+    matchesPreview,
+    diagnostics,
+    errors,
+  };
 }

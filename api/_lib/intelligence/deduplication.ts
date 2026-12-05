@@ -35,10 +35,11 @@ export const PT_STOP_WORDS_V2 = new Set([
 ]);
 
 const LOW_SPECIFICITY_TOKENS = new Set([
-  'mercado', 'economia', 'empresa', 'empresas', 'acoes', 'bilhoes', 'milhoes', 'reais', 'dolares',
+  'mercado', 'economia', 'empresa', 'empresas', 'acoes', 'bilhao', 'bilhoes', 'milhao', 'milhoes', 'reais', 'dolares',
   'setor', 'investidores', 'analise', 'resultado', 'resultados', 'relatorio', 'balanco',
   'impacto', 'cenario', 'dados', 'numeros', 'crescimento', 'queda', 'alta', 'valor',
-  'pais', 'nacional', 'internacional', 'mundial', 'oficial', 'anuncio', 'decisao'
+  'pais', 'nacional', 'internacional', 'mundial', 'oficial', 'anuncio', 'decisao',
+  'investimento', 'companhia', 'fabricante'
 ]);
 
 const TRACKING_QUERY_PARAMS = new Set([
@@ -205,6 +206,29 @@ const SEMANTIC_SYNONYM_MAP: Record<string, string> = {
   'retificacao': 'retifica',
   'esclarece': 'retifica',
   'errata': 'retifica',
+  'aporte': 'investimento',
+  'aportes': 'investimento',
+  'investimento': 'investimento',
+  'investimentos': 'investimento',
+  'fabrica': 'fabrica',
+  'fabricas': 'fabrica',
+  'planta': 'fabrica',
+  'plantas': 'fabrica',
+  'bi': 'bilhao',
+  'bilhao': 'bilhao',
+  'bilhoes': 'bilhao',
+  'bilionario': 'bilhao',
+  'bilionaria': 'bilhao',
+  'mi': 'milhao',
+  'milhao': 'milhao',
+  'milhoes': 'milhao',
+  'milionario': 'milhao',
+  'expansao': 'expansao',
+  'ampliacao': 'expansao',
+  'companhia': 'empresa',
+  'fabricante': 'empresa',
+  'acerta': 'firma_acordo',
+  'acertou': 'firma_acordo',
 };
 
 export type FactModality = 'CONFIRMED' | 'FORECAST' | 'CORRECTION' | 'NEUTRAL';
@@ -224,11 +248,18 @@ export type EventFacet =
   | 'INVESTIGATION_LEGAL'
   | 'GENERAL';
 
+export interface MonetaryValueAnchor {
+  currency: 'BRL' | 'USD' | 'EUR' | 'UNIT';
+  amountInMillions: number;
+  raw: string;
+}
+
 export interface FactualSignature {
   fiscalPeriods: string[];
   years: string[];
   percentages: string[];
   numbers: string[];
+  monetaryValues: MonetaryValueAnchor[];
   locations: string[];
   modelVersions: string[];
   modality: FactModality;
@@ -542,7 +573,7 @@ const BR_STATE_LOCATIONS: Array<{ code: string; patterns: RegExp }> = [
   { code: 'BR:CE', patterns: /\b(ceara|fortaleza|\bce\b)\b/ },
   { code: 'BR:PE', patterns: /\b(pernambuco|recife|\bpe\b)\b/ },
   { code: 'BR:AP', patterns: /\b(amapa|macapa)\b/ },
-  { code: 'BR:PA', patterns: /\b(para\b|belem)\b/ },
+  { code: 'BR:PA', patterns: /\b(estado do para|governo do para|governador do para|sul do para|paraense|belem|santarem|maraba|ananindeua)\b/ },
   { code: 'BR:AM', patterns: /\b(amazonas|manaus)\b/ },
   { code: 'BR:SC', patterns: /\b(santa catarina|florianopolis|\bsc\b)\b/ },
 ];
@@ -558,10 +589,13 @@ const COUNTRY_LOCATIONS: Array<{ code: string; patterns: RegExp }> = [
   { code: 'COUNTRY:RU', patterns: /\b(russia|moscou)\b/ },
 ];
 
-function extractLocations(norm: string): string[] {
+function extractLocations(norm: string, rawText = ''): string[] {
   const found: string[] = [];
   for (const st of BR_STATE_LOCATIONS) {
     if (st.patterns.test(norm)) found.push(st.code);
+  }
+  if (rawText && /\bPará\b/i.test(rawText)) {
+    found.push('BR:PA');
   }
   for (const co of COUNTRY_LOCATIONS) {
     if (co.patterns.test(norm)) found.push(co.code);
@@ -610,15 +644,39 @@ export function extractFactualSignature(rawText: string): FactualSignature {
   ).sort();
   const numbers = Array.from(
     new Set((norm.match(/(?:r\$|us\$|\$)?\s*\d+(?:[.,]\d+)?\s*(?:bi|bilhoes|bilhao|mi|milhoes|milhao|pontos?)?/g) || [])
-      .map((n) => n.trim())
-      .filter((n) => /\d{2,}|[.,]/.test(n)))
+      .map((n) =>
+        n
+          .trim()
+          .replace(/\bbilhoes?\b/g, 'bi')
+          .replace(/\bmilhoes?\b|\bmilhao\b/g, 'mi')
+          .replace(/\s+/g, ' ')
+      )
+      .filter((n) => /\d{2,}|[.,]|\b(?:bi|mi)\b/.test(n)))
   ).slice(0, 8);
+
+  const monetaryValues: MonetaryValueAnchor[] = [];
+  const moneyRegex = /(r\$|us\$|\$|euros?|eur)?\s*(\d+(?:[.,]\d+)?)\s*(bi|bilhoes|bilhao|mi|milhoes|milhao)\b/g;
+  let mMatch: RegExpExecArray | null;
+  while ((mMatch = moneyRegex.exec(norm)) !== null) {
+    const curRaw = (mMatch[1] || '').trim();
+    const numVal = parseFloat(mMatch[2].replace(',', '.'));
+    const unit = mMatch[3];
+    if (!Number.isFinite(numVal)) continue;
+    const currency: MonetaryValueAnchor['currency'] =
+      curRaw === 'r$' ? 'BRL' : curRaw === 'us$' || curRaw === '$' ? 'USD' : curRaw.startsWith('eur') ? 'EUR' : 'UNIT';
+    const multiplier = unit.startsWith('bi') ? 1000 : 1;
+    monetaryValues.push({
+      currency,
+      amountInMillions: Number((numVal * multiplier).toFixed(3)),
+      raw: mMatch[0].trim(),
+    });
+  }
 
   const isRetractionOrCorrection =
     /\b(errata|retifica|retificou|retificacao|desmente|nega|volta atras|corrigimos|correcao oficial|esclarece que|falsa noticia|boato)\b/.test(norm);
 
   const isUpdateSignal =
-    /\b(atualiza|atualizacao|atualizado|novo balanco|balanco final|nova etapa|sobe para|cai para|revisa para|ampliado|ampliada|amplia|corrigido|chega as lojas|inicio das vendas|preco oficial|abre inscricoes|concede registro|retificacao|conclui com sucesso)\b/.test(norm);
+    /\b(atualiza|atualizacao|atualizado|novo balanco|balanco final|nova etapa|nova data|novo calendario|novo cronograma|sobe para|cai para|revisa para|ampliado|ampliada|amplia|corrigido|chega as lojas|inicio das vendas|preco oficial|abre inscricoes|concede registro|retificacao|conclui com sucesso)\b/.test(norm);
 
   const headClause = norm.split(/[.!?]/)[0] || norm;
   // "prevê" em contratos/leis já firmados ("acordo firme ... prevê entregas") não torna o fato uma especulação
@@ -684,7 +742,8 @@ export function extractFactualSignature(rawText: string): FactualSignature {
     years,
     percentages,
     numbers,
-    locations: extractLocations(norm),
+    monetaryValues,
+    locations: extractLocations(norm, rawText),
     modelVersions: extractModelVersions(norm),
     modality,
     facet,
@@ -801,6 +860,37 @@ export function detectFactualConflicts(
     }
   }
 
+  // 8b. Conflito explícito de ordem de grandeza financeira quando ambos citam valores monetários
+  //     na mesma moeda sem qualquer sinal de atualização/revisão (ex: investimento de R$ 2 bi vs R$ 500 mi)
+  const monA = sigA.monetaryValues || [];
+  const monB = sigB.monetaryValues || [];
+  if (
+    monA.length > 0 &&
+    monB.length > 0 &&
+    !sigA.isUpdateSignal &&
+    !sigB.isUpdateSignal &&
+    !sigA.isRetractionOrCorrection &&
+    !sigB.isRetractionOrCorrection
+  ) {
+    let hasCompatibleMoney = false;
+    let comparablePair = false;
+    for (const a of monA) {
+      for (const b of monB) {
+        if (a.currency === b.currency || a.currency === 'UNIT' || b.currency === 'UNIT') {
+          comparablePair = true;
+          const maxAmt = Math.max(a.amountInMillions, b.amountInMillions);
+          const minAmt = Math.min(a.amountInMillions, b.amountInMillions);
+          if (minAmt > 0 && maxAmt / minAmt <= 1.25) {
+            hasCompatibleMoney = true;
+          }
+        }
+      }
+    }
+    if (comparablePair && !hasCompatibleMoney) {
+      flags.push(`CONFLICTING_MONETARY_SCALE:${monA[0].raw}!=${monB[0].raw}`);
+    }
+  }
+
   // 9. Janela temporal excessiva (republicação antiga / evento separado no tempo)
   if (options?.publishedAtA && options?.publishedAtB) {
     const msA = new Date(options.publishedAtA).getTime();
@@ -822,6 +912,7 @@ export function detectFactualConflicts(
       f.startsWith('CONFLICTING_EVENT_FACET') ||
       f === 'FORECAST_VS_CONFIRMED_MISMATCH' ||
       f.startsWith('CONFLICTING_PERCENTAGE') ||
+      f.startsWith('CONFLICTING_MONETARY_SCALE') ||
       f.startsWith('CONFLICTING_LOCATION') ||
       f.startsWith('CONFLICTING_MODEL_VERSION') ||
       f.startsWith('TEMPORAL_WINDOW_EXCEEDED')

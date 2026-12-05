@@ -158,6 +158,7 @@ const GENERIC_NON_ANCHOR_TOKENS = new Set([
   'semana', 'tarde', 'manha', 'noite', 'feira', 'dia', 'dias', 'horas', 'ano', 'anos',
   'indica', 'mostra', 'aponta', 'pode', 'sobre', 'nova', 'novo', 'hoje', 'ontem', 'regiao',
   'capital', 'capitais', 'estados', 'estado', 'publico', 'publica', 'social', 'trabalho',
+  'investimento', 'empresa', 'fabrica',
 ]);
 
 export interface PairMatchEvaluation {
@@ -245,14 +246,24 @@ export function evaluateArticleToEventMatch(
         ? 0.08 + entityOverlapRatio * 0.04
         : 0;
 
-  // Quantidade de âncoras quantitativas coincidentes (ex: 1,2% + R$ 5,74 ou 12% + 9 bilhoes)
+  // Quantidade de âncoras quantitativas coincidentes (ex: 1,2% + R$ 5,74, 12% + 9 bilhoes, ou R$ 2 bi == R$ 2 bilhoes)
   const matchedPcts = article.factualSignature.percentages.filter((p) =>
     target.factualSignature.percentages.includes(p)
   );
   const matchedNums = article.factualSignature.numbers.filter(
     (n) => n.length >= 2 && target.factualSignature.numbers.includes(n)
   );
-  const quantMatchesCount = matchedPcts.length + matchedNums.length;
+  const monA = article.factualSignature.monetaryValues || [];
+  const monB = target.factualSignature.monetaryValues || [];
+  const hasCanonicalMoneyMatch = monA.some((a) =>
+    monB.some(
+      (b) =>
+        (a.currency === b.currency || a.currency === 'UNIT' || b.currency === 'UNIT') &&
+        Math.min(a.amountInMillions, b.amountInMillions) > 0 &&
+        Math.max(a.amountInMillions, b.amountInMillions) / Math.min(a.amountInMillions, b.amountInMillions) <= 1.05
+    )
+  );
+  const quantMatchesCount = matchedPcts.length + matchedNums.length + (matchedNums.length === 0 && hasCanonicalMoneyMatch ? 1 : 0);
   const quantBoost =
     quantMatchesCount >= 2 ? 0.15 : quantMatchesCount === 1 ? 0.08 : 0;
 
@@ -279,7 +290,9 @@ export function evaluateArticleToEventMatch(
     hasUpdateOrCorrectionEvolution &&
     (sharedEntities.length >= 1 || specificBodyTokens.length >= 3 || hasCompoundProperAnchor) &&
     specificBodyTokens.length >= 2
-      ? 0.16
+      ? hasCompoundProperAnchor && specificBodyTokens.length >= 3
+        ? 0.21
+        : 0.16
       : 0;
 
   // Quando não há vínculo prévio de entidades no catálogo, compensa sobreposição lexical específica robusta
@@ -290,7 +303,7 @@ export function evaluateArticleToEventMatch(
         : specificTitleTokens.length >= 3 && titleSim.weightedJaccard >= 0.30
           ? 0.06
           : hasCompoundProperAnchor && hasUpdateOrCorrectionEvolution && specificBodyTokens.length >= 2
-            ? 0.06
+            ? 0.08
             : 0
       : 0;
 

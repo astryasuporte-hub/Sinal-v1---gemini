@@ -1254,8 +1254,10 @@ async function main() {
       snap.catalogTotals.multiSourceEvents >= 3 &&
       typeof snap?.catalogTotals?.entityLinkCoveragePct === 'number' &&
       typeof snap?.providerUsage24h?.gnews === 'number' &&
-      snap?.benchmarkSummary?.f1Pct === 97.67,
-    `40c: Snapshot V2.6.1 retorna multiSourceEvents=${snap?.catalogTotals?.multiSourceEvents}, entityCoverage=${snap?.catalogTotals?.entityLinkCoveragePct}%, providerUsage24h e benchmarkSummary`
+      typeof snap?.benchmarkSummary?.f1Pct === 'number' &&
+      snap.benchmarkSummary.f1Pct >= 97.67 &&
+      snap?.benchmarkStatus?.status === 'VERIFIED',
+    `40c: Snapshot V2.6.1 retorna multiSourceEvents=${snap?.catalogTotals?.multiSourceEvents}, entityCoverage=${snap?.catalogTotals?.entityLinkCoveragePct}%, providerUsage24h e benchmarkSummary (${snap?.benchmarkSummary?.f1Pct}%)`
   );
 
   // DCL + Rollback V2.6.1 + Reaplicação

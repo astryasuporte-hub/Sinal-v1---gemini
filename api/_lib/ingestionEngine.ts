@@ -19,12 +19,18 @@ import { executeSql, withTransaction, isPostgresConfigured } from './postgres.js
 import { getServerKeys, isAllowedDomain } from './common.js';
 import { SegmentedEventDispatchInput } from './notificationEngine.js';
 import {
-  compileEntityMatchers,
+  compileEntityMatchersWithDiagnostics,
+  EntityCatalogDiagnostics,
   linkEventEntities,
-  loadActiveEntityCatalog,
+  loadActiveEntityCatalogWithDiagnostics,
   matchCompiledEntities,
 } from './entityMatcher.js';
 import { enqueueNotificationOutbox } from './notificationOutbox.js';
+import {
+  executeResilientProviderJsonFetch,
+  ProviderRunTelemetry,
+  sanitizeProviderErrorMessage,
+} from './intelligence/providerResilience.js';
 import {
   canonicalizeUrl as canonicalizeUrlV26,
   deduplicateArticlesBatch,
@@ -74,6 +80,18 @@ export interface DryRunClusterPreview {
   entityIdsCount: number;
 }
 
+export interface DryRunDecisionItem {
+  clusterKey: string;
+  action: 'CREATE_EVENT' | 'UPDATE_EVENT' | 'UNCHANGED';
+  matchedEventId?: string | null;
+  title: string;
+  articlesCount: number;
+  domains: string[];
+  editorialState: string;
+  confidenceScore: number;
+  matchedEntityIds: string[];
+}
+
 export interface DryRunSimulationSummary {
   articlesReceived: number;
   validUniqueArticles: number;
@@ -82,11 +100,13 @@ export interface DryRunSimulationSummary {
   wouldUpdateEvents: number;
   wouldAttachOnlyEvents: number;
   wouldLeaveUnchanged: number;
+  wouldKeepUnchanged: number;
   wouldQueueAmbiguous: number;
   wouldLinkEntities: number;
   wouldNotifyCount: number;
   predictedAvgSourcesPerEvent: number;
   clusters: DryRunClusterPreview[];
+  decisions: DryRunDecisionItem[];
 }
 
 export interface IngestionResult {
@@ -100,6 +120,8 @@ export interface IngestionResult {
   eventsUpdated: number;
   sourcesUpserted: number;
   entityLinksCreated?: number;
+  entityDiagnostics?: EntityCatalogDiagnostics;
+  entityLinkErrors?: string[];
   outboxEnqueued?: number;
   notificationsCreated?: number;
   duplicatesRemoved?: number;
@@ -112,7 +134,7 @@ export interface IngestionResult {
   comparisonsAvoided?: number;
   clusteringDurationMs?: number;
   durationMs: number;
-  providers: Record<string, { configured: boolean; count: number; error?: string }>;
+  providers: Record<string, ProviderRunTelemetry | { configured: boolean; count: number; error?: string }>;
   dryRunPreview?: DryRunSimulationSummary;
   error?: string;
 }
@@ -278,157 +300,241 @@ export function detectCategory(title: string, description: string): { category: 
   return { category: 'Economia', topicSlug: 'economia' };
 }
 
-export async function fetchAllUpstreamArticles(keywords = ['brasil', 'economia', 'tecnologia']): Promise<{
+export interface FetchUpstreamOptions {
+  fetchFn?: typeof fetch;
+  sleepFn?: (ms: number) => Promise<void>;
+  nowFn?: () => number;
+  randomFn?: () => number;
+  maxRetries?: number;
+  maxInlineRetryWaitMs?: number;
+  defaultCooldownMsOn429?: number;
+  cacheTtlMs?: number;
+}
+
+function createInitialProviderTelemetry(configured: boolean): ProviderRunTelemetry {
+  return {
+    configured,
+    count: 0,
+    requestsAttempted: 0,
+    requestsSucceeded: 0,
+    retriesExecuted: 0,
+    rateLimited429Count: 0,
+    cacheHits: 0,
+    failuresCount: 0,
+    lastHttpStatus: null,
+    httpStatuses: [],
+    state: configured ? 'HEALTHY' : 'UNCONFIGURED',
+    cooldownUntil: null,
+    nextAllowedAttemptAt: null,
+    retryAfterSeconds: null,
+    durationMs: 0,
+  };
+}
+
+function applyResilientOutcomeToProviderTelemetry(
+  telemetry: ProviderRunTelemetry,
+  outcome: Awaited<ReturnType<typeof executeResilientProviderJsonFetch>>
+): void {
+  telemetry.requestsAttempted += outcome.attempts;
+  if (outcome.ok && !outcome.fromCache) telemetry.requestsSucceeded++;
+  telemetry.retriesExecuted += outcome.retriesExecuted;
+  telemetry.rateLimited429Count += outcome.rateLimited429Count;
+  if (outcome.fromCache) telemetry.cacheHits++;
+  if (!outcome.ok) telemetry.failuresCount++;
+  telemetry.durationMs += outcome.durationMs;
+  if (outcome.httpStatus !== null) telemetry.lastHttpStatus = outcome.httpStatus;
+  if (outcome.httpStatuses.length > 0) {
+    telemetry.httpStatuses.push(...outcome.httpStatuses);
+  }
+  if (outcome.cooldownUntil || outcome.skippedByCooldown) {
+    telemetry.state = 'COOLDOWN';
+    telemetry.cooldownUntil = outcome.cooldownUntil || telemetry.cooldownUntil;
+    telemetry.nextAllowedAttemptAt = outcome.cooldownUntil || telemetry.nextAllowedAttemptAt;
+    telemetry.retryAfterSeconds = outcome.retryAfterSeconds ?? telemetry.retryAfterSeconds;
+  } else if (!outcome.ok && telemetry.state !== 'COOLDOWN') {
+    telemetry.state = 'DEGRADED';
+  }
+  if (outcome.error) {
+    telemetry.error = sanitizeProviderErrorMessage(outcome.error);
+  }
+}
+
+export async function fetchAllUpstreamArticles(
+  keywords = ['brasil', 'economia', 'tecnologia'],
+  options?: FetchUpstreamOptions
+): Promise<{
   articles: UpstreamArticle[];
-  providers: Record<string, { configured: boolean; count: number; error?: string }>;
+  providers: Record<string, ProviderRunTelemetry>;
 }> {
   const keys = getServerKeys();
   const collected: UpstreamArticle[] = [];
-  const providers: Record<string, { configured: boolean; count: number; error?: string }> = {
-    gnews: { configured: Boolean(keys.GNEWS), count: 0 },
-    newsapi: { configured: Boolean(keys.NEWSAPI), count: 0 },
-    worldnews: { configured: Boolean(keys.WORLD_NEWS), count: 0 }
+  const normalizedKeywords = Array.from(
+    new Set(
+      (Array.isArray(keywords) && keywords.length > 0 ? keywords : ['brasil', 'economia', 'tecnologia'])
+        .map((k) => String(k || '').trim())
+        .filter(Boolean)
+    )
+  ).slice(0, 3);
+
+  const providers: Record<string, ProviderRunTelemetry> = {
+    gnews: createInitialProviderTelemetry(Boolean(keys.GNEWS)),
+    newsapi: createInitialProviderTelemetry(Boolean(keys.NEWSAPI)),
+    worldnews: createInitialProviderTelemetry(Boolean(keys.WORLD_NEWS)),
   };
 
   if (keys.GNEWS) {
-    for (const kw of keywords.slice(0, 3)) {
-      try {
-        const url = `https://gnews.io/api/v4/search?q=${encodeURIComponent(kw)}&lang=pt&country=br&max=10&apikey=${keys.GNEWS}`;
-        if (isAllowedDomain(url)) {
-          const ctrl = new AbortController();
-          const to = setTimeout(() => ctrl.abort(), 6000);
-          const res = await fetch(url, { signal: ctrl.signal });
-          clearTimeout(to);
+    for (const kw of normalizedKeywords) {
+      const url = `https://gnews.io/api/v4/search?q=${encodeURIComponent(kw)}&lang=pt&country=br&max=10&apikey=${keys.GNEWS}`;
+      const outcome = await executeResilientProviderJsonFetch<any>({
+        provider: 'gnews',
+        url,
+        cacheKey: `gnews:${kw.toLowerCase()}`,
+        maxRetries: options?.maxRetries,
+        maxInlineRetryWaitMs: options?.maxInlineRetryWaitMs,
+        defaultCooldownMsOn429: options?.defaultCooldownMsOn429,
+        cacheTtlMs: options?.cacheTtlMs,
+        fetchFn: options?.fetchFn,
+        sleepFn: options?.sleepFn,
+        nowFn: options?.nowFn,
+        randomFn: options?.randomFn,
+      });
 
-          if (res.ok) {
-            const data = await res.json();
-            if (Array.isArray(data.articles)) {
-              for (const art of data.articles) {
-                if (!art.title || !art.url) continue;
-                let domain = 'gnews.io';
-                try { domain = new URL(art.url).hostname.replace(/^www\./, '').toLowerCase(); } catch {}
-                const canUrl = canonicalizeUrl(art.url);
-                const desc = String(art.description || art.content || art.title || '').trim();
-                const cat = detectCategory(art.title, desc);
+      applyResilientOutcomeToProviderTelemetry(providers.gnews, outcome);
 
-                collected.push({
-                  title: String(art.title).trim(),
-                  url: art.url,
-                  canonicalUrl: canUrl,
-                  description: desc,
-                  sourceName: art.source?.name || domain,
-                  domain,
-                  imageUrl: art.image || undefined,
-                  publishedAt: art.publishedAt || new Date().toISOString(),
-                  category: cat.category,
-                  topicSlug: cat.topicSlug
-                });
-                providers.gnews.count++;
-              }
-            }
-          } else {
-            providers.gnews.error = `HTTP ${res.status}`;
-          }
+      if (outcome.ok && Array.isArray(outcome.data?.articles)) {
+        for (const art of outcome.data.articles) {
+          if (!art?.title || !art?.url) continue;
+          let domain = 'gnews.io';
+          try {
+            domain = new URL(art.url).hostname.replace(/^www\./, '').toLowerCase();
+          } catch {}
+          const canUrl = canonicalizeUrl(art.url);
+          const desc = String(art.description || art.content || art.title || '').trim();
+          const cat = detectCategory(art.title, desc);
+
+          collected.push({
+            title: String(art.title).trim(),
+            url: art.url,
+            canonicalUrl: canUrl,
+            description: desc,
+            sourceName: art.source?.name || domain,
+            domain,
+            imageUrl: art.image || undefined,
+            publishedAt: art.publishedAt || new Date().toISOString(),
+            category: cat.category,
+            topicSlug: cat.topicSlug,
+          });
+          providers.gnews.count++;
         }
-      } catch (err: any) {
-        providers.gnews.error = err?.message || 'Timeout/Erro de rede';
+      }
+
+      // Se entrou em cooldown (HTTP 429), interrompe apenas as próximas keywords deste provedor
+      // preservando cota e seguindo para os demais provedores (fallback gracioso).
+      if (providers.gnews.state === 'COOLDOWN') {
+        break;
       }
     }
   }
 
   if (keys.NEWSAPI) {
-    for (const kw of keywords.slice(0, 3)) {
-      try {
-        const url = `https://newsapi.org/v2/everything?q=${encodeURIComponent(kw)}&language=pt&sortBy=publishedAt&pageSize=10&apiKey=${keys.NEWSAPI}`;
-        if (isAllowedDomain(url)) {
-          const ctrl = new AbortController();
-          const to = setTimeout(() => ctrl.abort(), 6000);
-          const res = await fetch(url, {
-            signal: ctrl.signal,
-            headers: { 'User-Agent': 'FatosBR-Engine/1.0' }
+    for (const kw of normalizedKeywords) {
+      const url = `https://newsapi.org/v2/everything?q=${encodeURIComponent(kw)}&language=pt&sortBy=publishedAt&pageSize=10&apiKey=${keys.NEWSAPI}`;
+      const outcome = await executeResilientProviderJsonFetch<any>({
+        provider: 'newsapi',
+        url,
+        cacheKey: `newsapi:${kw.toLowerCase()}`,
+        headers: { 'User-Agent': 'FatosBR-Engine/1.0' },
+        maxRetries: options?.maxRetries,
+        maxInlineRetryWaitMs: options?.maxInlineRetryWaitMs,
+        defaultCooldownMsOn429: options?.defaultCooldownMsOn429,
+        cacheTtlMs: options?.cacheTtlMs,
+        fetchFn: options?.fetchFn,
+        sleepFn: options?.sleepFn,
+        nowFn: options?.nowFn,
+        randomFn: options?.randomFn,
+      });
+
+      applyResilientOutcomeToProviderTelemetry(providers.newsapi, outcome);
+
+      if (outcome.ok && Array.isArray(outcome.data?.articles)) {
+        for (const art of outcome.data.articles) {
+          if (!art?.title || !art?.url || String(art.title).includes('[Removed]')) continue;
+          let domain = 'newsapi.org';
+          try {
+            domain = new URL(art.url).hostname.replace(/^www\./, '').toLowerCase();
+          } catch {}
+          const canUrl = canonicalizeUrl(art.url);
+          const desc = String(art.description || art.content || art.title || '').trim();
+          const cat = detectCategory(art.title, desc);
+
+          collected.push({
+            title: String(art.title).trim(),
+            url: art.url,
+            canonicalUrl: canUrl,
+            description: desc,
+            sourceName: art.source?.name || domain,
+            domain,
+            author: art.author || undefined,
+            imageUrl: art.urlToImage || undefined,
+            publishedAt: art.publishedAt || new Date().toISOString(),
+            category: cat.category,
+            topicSlug: cat.topicSlug,
           });
-          clearTimeout(to);
-
-          if (res.ok) {
-            const data = await res.json();
-            if (Array.isArray(data.articles)) {
-              for (const art of data.articles) {
-                if (!art.title || !art.url || art.title.includes('[Removed]')) continue;
-                let domain = 'newsapi.org';
-                try { domain = new URL(art.url).hostname.replace(/^www\./, '').toLowerCase(); } catch {}
-                const canUrl = canonicalizeUrl(art.url);
-                const desc = String(art.description || art.content || art.title || '').trim();
-                const cat = detectCategory(art.title, desc);
-
-                collected.push({
-                  title: String(art.title).trim(),
-                  url: art.url,
-                  canonicalUrl: canUrl,
-                  description: desc,
-                  sourceName: art.source?.name || domain,
-                  domain,
-                  author: art.author || undefined,
-                  imageUrl: art.urlToImage || undefined,
-                  publishedAt: art.publishedAt || new Date().toISOString(),
-                  category: cat.category,
-                  topicSlug: cat.topicSlug
-                });
-                providers.newsapi.count++;
-              }
-            }
-          } else {
-            providers.newsapi.error = `HTTP ${res.status}`;
-          }
+          providers.newsapi.count++;
         }
-      } catch (err: any) {
-        providers.newsapi.error = err?.message || 'Timeout/Erro de rede';
+      }
+
+      if (providers.newsapi.state === 'COOLDOWN') {
+        break;
       }
     }
   }
 
   if (keys.WORLD_NEWS) {
-    try {
-      const wnQuery = keywords[0] || 'brasil';
-      const url = `https://api.worldnewsapi.com/search-news?text=${encodeURIComponent(wnQuery)}&language=pt&number=10&api-key=${keys.WORLD_NEWS}`;
-      if (isAllowedDomain(url)) {
-        const ctrl = new AbortController();
-        const to = setTimeout(() => ctrl.abort(), 6000);
-        const res = await fetch(url, { signal: ctrl.signal });
-        clearTimeout(to);
+    const wnQuery = normalizedKeywords[0] || 'brasil';
+    const url = `https://api.worldnewsapi.com/search-news?text=${encodeURIComponent(wnQuery)}&language=pt&number=10&api-key=${keys.WORLD_NEWS}`;
+    const outcome = await executeResilientProviderJsonFetch<any>({
+      provider: 'worldnews',
+      url,
+      cacheKey: `worldnews:${wnQuery.toLowerCase()}`,
+      maxRetries: options?.maxRetries,
+      maxInlineRetryWaitMs: options?.maxInlineRetryWaitMs,
+      defaultCooldownMsOn429: options?.defaultCooldownMsOn429,
+      cacheTtlMs: options?.cacheTtlMs,
+      fetchFn: options?.fetchFn,
+      sleepFn: options?.sleepFn,
+      nowFn: options?.nowFn,
+      randomFn: options?.randomFn,
+    });
 
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.news)) {
-            for (const item of data.news) {
-              if (!item.title || !item.url) continue;
-              let domain = 'worldnewsapi.com';
-              try { domain = new URL(item.url).hostname.replace(/^www\./, '').toLowerCase(); } catch {}
-              const canUrl = canonicalizeUrl(item.url);
-              const desc = String(item.text || item.title || '').slice(0, 400).trim();
-              const cat = detectCategory(item.title, desc);
+    applyResilientOutcomeToProviderTelemetry(providers.worldnews, outcome);
 
-              collected.push({
-                title: String(item.title).trim(),
-                url: item.url,
-                canonicalUrl: canUrl,
-                description: desc,
-                sourceName: domain.split('.')[0].toUpperCase(),
-                domain,
-                author: item.authors?.[0] || undefined,
-                imageUrl: item.image || undefined,
-                publishedAt: item.publish_date || new Date().toISOString(),
-                category: cat.category,
-                topicSlug: cat.topicSlug
-              });
-              providers.worldnews.count++;
-            }
-          }
-        } else {
-          providers.worldnews.error = `HTTP ${res.status}`;
-        }
+    if (outcome.ok && Array.isArray(outcome.data?.news)) {
+      for (const item of outcome.data.news) {
+        if (!item?.title || !item?.url) continue;
+        let domain = 'worldnewsapi.com';
+        try {
+          domain = new URL(item.url).hostname.replace(/^www\./, '').toLowerCase();
+        } catch {}
+        const canUrl = canonicalizeUrl(item.url);
+        const desc = String(item.text || item.title || '').slice(0, 400).trim();
+        const cat = detectCategory(item.title, desc);
+
+        collected.push({
+          title: String(item.title).trim(),
+          url: item.url,
+          canonicalUrl: canUrl,
+          description: desc,
+          sourceName: domain.split('.')[0].toUpperCase(),
+          domain,
+          author: item.authors?.[0] || undefined,
+          imageUrl: item.image || undefined,
+          publishedAt: item.publish_date || new Date().toISOString(),
+          category: cat.category,
+          topicSlug: cat.topicSlug,
+        });
+        providers.worldnews.count++;
       }
-    } catch (err: any) {
-      providers.worldnews.error = err?.message || 'Timeout/Erro de rede';
     }
   }
 
@@ -460,6 +566,7 @@ export async function runServerSideIngestion(options?: {
   dryRun?: boolean;
   candidateWindowDays?: number;
   maxCandidateEvents?: number;
+  providerFetchOptions?: FetchUpstreamOptions;
 }): Promise<IngestionResult> {
   const startTime = Date.now();
   const isDryRun = options?.dryRun === true;
@@ -486,7 +593,9 @@ export async function runServerSideIngestion(options?: {
   let sqlQueriesCount = 0;
 
   try {
-    const { articles: rawArticles, providers } = await deps.fetchUpstreamFn(options?.keywords);
+    const { articles: rawArticles, providers } = options?.providerFetchOptions
+      ? await deps.fetchUpstreamFn(options?.keywords, options.providerFetchOptions)
+      : await deps.fetchUpstreamFn(options?.keywords);
 
     // Camada 1-4 em memória inicial sobre lote bruto
     const initialDedup = deduplicateArticlesBatch(rawArticles);
@@ -523,11 +632,13 @@ export async function runServerSideIngestion(options?: {
                 wouldUpdateEvents: 0,
                 wouldAttachOnlyEvents: 0,
                 wouldLeaveUnchanged: 0,
+                wouldKeepUnchanged: 0,
                 wouldQueueAmbiguous: 0,
                 wouldLinkEntities: 0,
                 wouldNotifyCount: 0,
                 predictedAvgSourcesPerEvent: 0,
                 clusters: [],
+                decisions: [],
               },
             }
           : {}),
@@ -540,6 +651,8 @@ export async function runServerSideIngestion(options?: {
     let eventsUpdated = 0;
     let eventsUnchanged = 0;
     let entityLinksCreated = 0;
+    let entityDiagnostics: EntityCatalogDiagnostics | undefined;
+    const entityLinkErrors: string[] = [];
     let outboxEnqueued = 0;
     let ambiguousQueued = 0;
     let aiCallsCount = 0;
@@ -569,8 +682,9 @@ export async function runServerSideIngestion(options?: {
         return deps.executeSql(text, params);
       };
 
-      const entityCatalog = await loadActiveEntityCatalog((sql, p) => qRead(sql, p));
-      const entityMatchers = compileEntityMatchers(entityCatalog);
+      const entityRes = await loadActiveEntityCatalogWithDiagnostics((sql, p) => qRead(sql, p));
+      entityDiagnostics = entityRes.diagnostics;
+      const entityMatchers = compileEntityMatchersWithDiagnostics(entityRes.catalog).matchers;
 
       const candidateUrls = initialDedup.unique.map((a) => a.canonicalUrl);
       const candidateHashes = initialDedup.unique.map((a) => a.contentHash);
@@ -617,6 +731,7 @@ export async function runServerSideIngestion(options?: {
           eventsUpdated: 0,
           sourcesUpserted: 0,
           entityLinksCreated: 0,
+          entityDiagnostics,
           outboxEnqueued: 0,
           notificationsCreated: 0,
           duplicatesRemoved: totalDuplicatesRemoved,
@@ -638,11 +753,13 @@ export async function runServerSideIngestion(options?: {
             wouldUpdateEvents: 0,
             wouldAttachOnlyEvents: 0,
             wouldLeaveUnchanged: initialDedup.unique.length,
+            wouldKeepUnchanged: initialDedup.unique.length,
             wouldQueueAmbiguous: 0,
             wouldLinkEntities: 0,
             wouldNotifyCount: 0,
             predictedAvgSourcesPerEvent: 0,
             clusters: [],
+            decisions: [],
           },
         };
       }
@@ -801,6 +918,7 @@ export async function runServerSideIngestion(options?: {
       let wouldNotifyCount = 0;
       let totalPredictedSources = 0;
       const clusterPreviews: DryRunClusterPreview[] = [];
+      const decisionItems: DryRunDecisionItem[] = [];
 
       for (const cl of outcome.clusters) {
         const primary = cl.anchorArticle;
@@ -870,6 +988,22 @@ export async function runServerSideIngestion(options?: {
             significantChangeReason: lifecycle.significantChangeReason,
             entityIdsCount: allEntityIds.length,
           });
+          decisionItems.push({
+            clusterKey: cl.existingDbEvent?.id || primary.canonicalUrl,
+            action:
+              action === 'CREATE'
+                ? 'CREATE_EVENT'
+                : action === 'UPDATE'
+                  ? 'UPDATE_EVENT'
+                  : 'UNCHANGED',
+            matchedEventId: cl.existingDbEvent?.id || null,
+            title: structured.title,
+            articlesCount: lifecycle.totalArticleCount,
+            domains: Array.from(new Set(cl.articles.map((a) => a.article.domain))),
+            editorialState: lifecycle.editorialState,
+            confidenceScore: cl.confidenceScore,
+            matchedEntityIds: allEntityIds,
+          });
         }
       }
 
@@ -889,6 +1023,7 @@ export async function runServerSideIngestion(options?: {
         eventsUpdated: 0,
         sourcesUpserted: 0,
         entityLinksCreated: 0,
+        entityDiagnostics,
         outboxEnqueued: 0,
         notificationsCreated: 0,
         duplicatesRemoved: totalDuplicatesRemoved,
@@ -910,11 +1045,13 @@ export async function runServerSideIngestion(options?: {
           wouldUpdateEvents,
           wouldAttachOnlyEvents,
           wouldLeaveUnchanged,
+          wouldKeepUnchanged: wouldLeaveUnchanged,
           wouldQueueAmbiguous: outcome.ambiguousReviews.length,
           wouldLinkEntities,
           wouldNotifyCount,
           predictedAvgSourcesPerEvent,
           clusters: clusterPreviews,
+          decisions: decisionItems,
         },
       };
     }
@@ -925,9 +1062,38 @@ export async function runServerSideIngestion(options?: {
         return client.query(text, params);
       };
 
-      // 1. Prefetch em lote: catálogo de entidades + tópicos existentes
-      const entityCatalog = await loadActiveEntityCatalog((sql, p) => q(sql, p));
-      const entityMatchers = compileEntityMatchers(entityCatalog);
+      // 0. Sonda única de capacidade do esquema (evita dezenas de SAVEPOINT/RELEASE por artigo/evento)
+      let schemaKnown = false;
+      let hasArticleV26Cols = true;
+      let hasEventV26Cols = true;
+      let hasSourceDiversityCol = true;
+      try {
+        const colRes = await q(
+          `SELECT table_name, column_name
+             FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name IN ('articles', 'events')
+              AND column_name IN ('id', 'content_hash', 'editorial_state', 'source_diversity_count')`
+        );
+        const colRows = colRes.rows || [];
+        if (colRows.length > 0) {
+          schemaKnown = true;
+          hasArticleV26Cols = colRows.some(
+            (r: any) => r.table_name === 'articles' && r.column_name === 'content_hash'
+          );
+          hasEventV26Cols = colRows.some(
+            (r: any) => r.table_name === 'events' && r.column_name === 'editorial_state'
+          );
+          hasSourceDiversityCol = colRows.some(
+            (r: any) => r.table_name === 'events' && r.column_name === 'source_diversity_count'
+          );
+        }
+      } catch {}
+
+      // 1. Prefetch em lote: catálogo de entidades com diagnóstico + tópicos existentes
+      const entityRes = await loadActiveEntityCatalogWithDiagnostics((sql, p) => q(sql, p));
+      entityDiagnostics = entityRes.diagnostics;
+      const entityMatchers = compileEntityMatchersWithDiagnostics(entityRes.catalog).matchers;
 
       const topicMap = new Map<string, string>();
       const existingTopics = await q(
@@ -937,25 +1103,49 @@ export async function runServerSideIngestion(options?: {
         if (row.slug && row.id) topicMap.set(row.slug, row.id);
       }
 
-      // Garante tópicos faltantes (sem category ou brand_color -> previne erro 42703)
+      // Garante tópicos faltantes em lote único (sem N queries por tópico)
+      const missingTopicsMap = new Map<string, { id: string; name: string; slug: string }>();
       for (const art of initialDedup.unique) {
         const slug = art.topicSlug;
-        if (topicMap.has(slug)) continue;
-
-        const topicUuid = generateDeterministicUuidV5(`topic:${slug}`);
-        const topicName = art.category || (slug.charAt(0).toUpperCase() + slug.slice(1));
-        const insRes = await q(
+        if (!topicMap.has(slug) && !missingTopicsMap.has(slug)) {
+          missingTopicsMap.set(slug, {
+            id: generateDeterministicUuidV5(`topic:${slug}`),
+            name: art.category || (slug.charAt(0).toUpperCase() + slug.slice(1)),
+            slug,
+          });
+        }
+      }
+      if (missingTopicsMap.size > 0) {
+        const missingList = Array.from(missingTopicsMap.values());
+        const placeholders: string[] = [];
+        const params: any[] = [];
+        let pIdx = 1;
+        for (const t of missingList) {
+          placeholders.push(`($${pIdx++}, $${pIdx++}, $${pIdx++}, true, false, NOW(), NOW())`);
+          params.push(t.id, t.name, t.slug);
+        }
+        const insTopicsRes = await q(
           `INSERT INTO public.topics (id, name, slug, is_active, is_featured, created_at, updated_at)
-           VALUES ($1, $2, $3, true, false, NOW(), NOW())
+           VALUES ${placeholders.join(', ')}
            ON CONFLICT (slug) DO NOTHING
-           RETURNING id`,
-          [topicUuid, topicName, slug]
+           RETURNING id, slug`,
+          params
         );
-        if (insRes.rows.length > 0 && insRes.rows[0].id) {
-          topicMap.set(slug, insRes.rows[0].id);
-        } else {
-          const refetch = await q(`SELECT id FROM public.topics WHERE slug = $1 LIMIT 1`, [slug]);
-          topicMap.set(slug, refetch.rows[0]?.id || topicUuid);
+        for (const r of insTopicsRes.rows || []) {
+          if (r.slug && r.id) topicMap.set(String(r.slug), String(r.id));
+        }
+        const stillMissingSlugs = missingList.filter((t) => !topicMap.has(t.slug)).map((t) => t.slug);
+        if (stillMissingSlugs.length > 0) {
+          const refetch = await q(
+            `SELECT id, slug FROM public.topics WHERE slug = ANY($1::text[])`,
+            [stillMissingSlugs]
+          );
+          for (const r of refetch.rows || []) {
+            if (r.slug && r.id) topicMap.set(String(r.slug), String(r.id));
+          }
+          for (const t of missingList) {
+            if (!topicMap.has(t.slug)) topicMap.set(t.slug, t.id);
+          }
         }
       }
 
@@ -965,28 +1155,52 @@ export async function runServerSideIngestion(options?: {
       const knownCanonicalUrls = new Set<string>();
       const knownContentHashes = new Set<string>();
 
-      await q(`SAVEPOINT sp_known_articles`);
-      try {
-        const knownRes = await q(
-          `SELECT canonical_url, content_hash
-             FROM public.articles
-            WHERE canonical_url = ANY($1::text[])
-               OR (content_hash IS NOT NULL AND content_hash = ANY($2::text[]))`,
-          [candidateUrls, candidateHashes]
-        );
-        for (const r of knownRes.rows || []) {
-          if (r.canonical_url) knownCanonicalUrls.add(String(r.canonical_url));
-          if (r.content_hash) knownContentHashes.add(String(r.content_hash));
+      if (schemaKnown) {
+        if (hasArticleV26Cols) {
+          const knownRes = await q(
+            `SELECT canonical_url, content_hash
+               FROM public.articles
+              WHERE canonical_url = ANY($1::text[])
+                 OR (content_hash IS NOT NULL AND content_hash = ANY($2::text[]))`,
+            [candidateUrls, candidateHashes]
+          );
+          for (const r of knownRes.rows || []) {
+            if (r.canonical_url) knownCanonicalUrls.add(String(r.canonical_url));
+            if (r.content_hash) knownContentHashes.add(String(r.content_hash));
+          }
+        } else {
+          const legacyKnownRes = await q(
+            `SELECT canonical_url FROM public.articles WHERE canonical_url = ANY($1::text[])`,
+            [candidateUrls]
+          );
+          for (const r of legacyKnownRes.rows || []) {
+            if (r.canonical_url) knownCanonicalUrls.add(String(r.canonical_url));
+          }
         }
-        await q(`RELEASE SAVEPOINT sp_known_articles`);
-      } catch {
-        await q(`ROLLBACK TO SAVEPOINT sp_known_articles`);
-        const legacyKnownRes = await q(
-          `SELECT canonical_url FROM public.articles WHERE canonical_url = ANY($1::text[])`,
-          [candidateUrls]
-        );
-        for (const r of legacyKnownRes.rows || []) {
-          if (r.canonical_url) knownCanonicalUrls.add(String(r.canonical_url));
+      } else {
+        await q(`SAVEPOINT sp_known_articles`);
+        try {
+          const knownRes = await q(
+            `SELECT canonical_url, content_hash
+               FROM public.articles
+              WHERE canonical_url = ANY($1::text[])
+                 OR (content_hash IS NOT NULL AND content_hash = ANY($2::text[]))`,
+            [candidateUrls, candidateHashes]
+          );
+          for (const r of knownRes.rows || []) {
+            if (r.canonical_url) knownCanonicalUrls.add(String(r.canonical_url));
+            if (r.content_hash) knownContentHashes.add(String(r.content_hash));
+          }
+          await q(`RELEASE SAVEPOINT sp_known_articles`);
+        } catch {
+          await q(`ROLLBACK TO SAVEPOINT sp_known_articles`);
+          const legacyKnownRes = await q(
+            `SELECT canonical_url FROM public.articles WHERE canonical_url = ANY($1::text[])`,
+            [candidateUrls]
+          );
+          for (const r of legacyKnownRes.rows || []) {
+            if (r.canonical_url) knownCanonicalUrls.add(String(r.canonical_url));
+          }
         }
       }
 
@@ -1026,7 +1240,7 @@ export async function runServerSideIngestion(options?: {
         return;
       }
 
-      // 3. Upsert em lote otimizado de fontes em public.news_sources
+      // 3. Upsert em lote único de fontes faltantes em public.news_sources
       const sourceMap = new Map<string, { id: string; authority: number }>();
       const uniqueDomains = Array.from(new Set(newUniqueArticles.map((a) => a.domain)));
       const existingSrcRes = await q(
@@ -1040,131 +1254,200 @@ export async function runServerSideIngestion(options?: {
         });
       }
 
+      const missingSourcesMap = new Map<string, { id: string; name: string; slug: string; domain: string }>();
       for (const art of newUniqueArticles) {
-        if (sourceMap.has(art.domain)) continue;
+        if (sourceMap.has(art.domain) || missingSourcesMap.has(art.domain)) continue;
         const sourceUuid = generateDeterministicUuidV5(`source:${art.domain}`);
         const baseSlug = generateSlug(art.sourceName || art.domain, 40);
-        const uniqueSlug = `${baseSlug}-${sourceUuid.slice(0, 8)}`;
-
-        const srcRes = await q(
+        missingSourcesMap.set(art.domain, {
+          id: sourceUuid,
+          name: art.sourceName || art.domain,
+          slug: `${baseSlug}-${sourceUuid.slice(0, 8)}`,
+          domain: art.domain,
+        });
+      }
+      if (missingSourcesMap.size > 0) {
+        const missingList = Array.from(missingSourcesMap.values());
+        const placeholders: string[] = [];
+        const params: any[] = [];
+        let pIdx = 1;
+        for (const s of missingList) {
+          placeholders.push(`($${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, 'BR', 'pt', 80, true, NOW(), NOW())`);
+          params.push(s.id, s.name, s.slug, s.domain);
+        }
+        const srcBatchRes = await q(
           `INSERT INTO public.news_sources (
             id, name, slug, domain, country_code, language_code, authority_score, is_active, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, 'BR', 'pt', 80, true, NOW(), NOW())
+          ) VALUES ${placeholders.join(', ')}
           ON CONFLICT (domain) DO UPDATE SET
             name = EXCLUDED.name,
             updated_at = NOW()
-          RETURNING id, COALESCE(authority_score, 80) AS authority_score`,
-          [sourceUuid, art.sourceName, uniqueSlug, art.domain]
+          RETURNING id, domain, COALESCE(authority_score, 80) AS authority_score`,
+          params
         );
-
-        sourceMap.set(art.domain, {
-          id: srcRes.rows[0]?.id || sourceUuid,
-          authority: Number(srcRes.rows[0]?.authority_score || 80),
-        });
-        sourcesUpserted++;
+        for (const r of srcBatchRes.rows || []) {
+          sourceMap.set(String(r.domain), {
+            id: String(r.id),
+            authority: Number(r.authority_score || 80),
+          });
+        }
+        sourcesUpserted += missingList.length;
       }
 
-      // 4. Persistência das matérias novas + matching de entidades em memória
-      const clusterableArticles: ClusterableArticle[] = [];
-      for (const art of newUniqueArticles) {
+      // 4. Persistência em lote das matérias novas + matching de entidades em memória
+      const persistedArticleByUrl = new Map<string, { id: string; isNew: boolean }>();
+      const preparedArticles = newUniqueArticles.map((art) => {
         const srcInfo = sourceMap.get(art.domain);
         const sourceId = srcInfo?.id || generateDeterministicUuidV5(`source:${art.domain}`);
         const articleUuid = generateDeterministicUuidV5(`article:${art.canonicalUrl}`);
+        return { art, srcInfo, sourceId, articleUuid };
+      });
 
-        await q(`SAVEPOINT sp_insert_article_v26`);
-        let savedId = articleUuid;
-        let isNew = true;
-        try {
-          const artRes = await q(
-            `INSERT INTO public.articles (
-              id, source_id, canonical_url, url, title, description, author, image_url,
-              language_code, published_at, content_hash, dedup_fingerprint, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pt', $9, $10, $11, NOW(), NOW())
-            ON CONFLICT (canonical_url) DO UPDATE SET
-              title = EXCLUDED.title,
-              description = EXCLUDED.description,
-              url = EXCLUDED.url,
-              content_hash = COALESCE(EXCLUDED.content_hash, public.articles.content_hash),
-              dedup_fingerprint = COALESCE(EXCLUDED.dedup_fingerprint, public.articles.dedup_fingerprint),
-              image_url = COALESCE(EXCLUDED.image_url, public.articles.image_url),
-              updated_at = NOW()
-            RETURNING id, (xmax = 0) AS is_new`,
-            [
-              articleUuid,
-              sourceId,
-              art.canonicalUrl,
-              art.url,
-              art.title,
-              art.description,
-              art.author || null,
-              art.imageUrl || null,
-              art.publishedAt ? new Date(art.publishedAt) : new Date(),
-              art.contentHash,
-              art.dedupFingerprint,
-            ]
+      const persistArticlesBatchV26 = async (batch: typeof preparedArticles) => {
+        const placeholders: string[] = [];
+        const params: any[] = [];
+        let pIdx = 1;
+        for (const item of batch) {
+          placeholders.push(
+            `($${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, 'pt', $${pIdx++}, $${pIdx++}, $${pIdx++}, NOW(), NOW())`
           );
-          savedId = artRes.rows[0]?.id || articleUuid;
-          isNew = Boolean(artRes.rows[0]?.is_new);
-          await q(`RELEASE SAVEPOINT sp_insert_article_v26`);
-        } catch {
-          await q(`ROLLBACK TO SAVEPOINT sp_insert_article_v26`);
-          const legacyRes = await q(
-            `INSERT INTO public.articles (
-              id, source_id, canonical_url, url, title, description, author, image_url,
-              language_code, published_at, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pt', $9, NOW(), NOW())
-            ON CONFLICT (canonical_url) DO UPDATE SET
-              title = EXCLUDED.title,
-              description = EXCLUDED.description,
-              url = EXCLUDED.url,
-              image_url = COALESCE(EXCLUDED.image_url, public.articles.image_url),
-              updated_at = NOW()
-            RETURNING id, (xmax = 0) AS is_new`,
-            [
-              articleUuid,
-              sourceId,
-              art.canonicalUrl,
-              art.url,
-              art.title,
-              art.description,
-              art.author || null,
-              art.imageUrl || null,
-              art.publishedAt ? new Date(art.publishedAt) : new Date(),
-            ]
+          params.push(
+            item.articleUuid,
+            item.sourceId,
+            item.art.canonicalUrl,
+            item.art.url,
+            item.art.title,
+            item.art.description,
+            item.art.author || null,
+            item.art.imageUrl || null,
+            item.art.publishedAt ? new Date(item.art.publishedAt) : new Date(),
+            item.art.contentHash,
+            item.art.dedupFingerprint
           );
-          savedId = legacyRes.rows[0]?.id || articleUuid;
-          isNew = Boolean(legacyRes.rows[0]?.is_new);
         }
+        const artRes = await q(
+          `INSERT INTO public.articles (
+            id, source_id, canonical_url, url, title, description, author, image_url,
+            language_code, published_at, content_hash, dedup_fingerprint, created_at, updated_at
+          ) VALUES ${placeholders.join(', ')}
+          ON CONFLICT (canonical_url) DO UPDATE SET
+            title = EXCLUDED.title,
+            description = EXCLUDED.description,
+            url = EXCLUDED.url,
+            content_hash = COALESCE(EXCLUDED.content_hash, public.articles.content_hash),
+            dedup_fingerprint = COALESCE(EXCLUDED.dedup_fingerprint, public.articles.dedup_fingerprint),
+            image_url = COALESCE(EXCLUDED.image_url, public.articles.image_url),
+            updated_at = NOW()
+          RETURNING id, canonical_url, (xmax = 0) AS is_new`,
+          params
+        );
+        for (const r of artRes.rows || []) {
+          persistedArticleByUrl.set(String(r.canonical_url), {
+            id: String(r.id),
+            isNew: Boolean(r.is_new),
+          });
+        }
+      };
 
+      const persistArticlesBatchLegacy = async (batch: typeof preparedArticles) => {
+        const placeholders: string[] = [];
+        const params: any[] = [];
+        let pIdx = 1;
+        for (const item of batch) {
+          placeholders.push(
+            `($${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, 'pt', $${pIdx++}, NOW(), NOW())`
+          );
+          params.push(
+            item.articleUuid,
+            item.sourceId,
+            item.art.canonicalUrl,
+            item.art.url,
+            item.art.title,
+            item.art.description,
+            item.art.author || null,
+            item.art.imageUrl || null,
+            item.art.publishedAt ? new Date(item.art.publishedAt) : new Date()
+          );
+        }
+        const legacyRes = await q(
+          `INSERT INTO public.articles (
+            id, source_id, canonical_url, url, title, description, author, image_url,
+            language_code, published_at, created_at, updated_at
+          ) VALUES ${placeholders.join(', ')}
+          ON CONFLICT (canonical_url) DO UPDATE SET
+            title = EXCLUDED.title,
+            description = EXCLUDED.description,
+            url = EXCLUDED.url,
+            image_url = COALESCE(EXCLUDED.image_url, public.articles.image_url),
+            updated_at = NOW()
+          RETURNING id, canonical_url, (xmax = 0) AS is_new`,
+          params
+        );
+        for (const r of legacyRes.rows || []) {
+          persistedArticleByUrl.set(String(r.canonical_url), {
+            id: String(r.id),
+            isNew: Boolean(r.is_new),
+          });
+        }
+      };
+
+      const artChunkSize = 50;
+      for (let i = 0; i < preparedArticles.length; i += artChunkSize) {
+        const chunk = preparedArticles.slice(i, i + artChunkSize);
+        if (schemaKnown) {
+          if (hasArticleV26Cols) {
+            await persistArticlesBatchV26(chunk);
+          } else {
+            await persistArticlesBatchLegacy(chunk);
+          }
+        } else {
+          await q(`SAVEPOINT sp_insert_article_v26`);
+          try {
+            await persistArticlesBatchV26(chunk);
+            await q(`RELEASE SAVEPOINT sp_insert_article_v26`);
+          } catch {
+            await q(`ROLLBACK TO SAVEPOINT sp_insert_article_v26`);
+            await persistArticlesBatchLegacy(chunk);
+          }
+        }
+      }
+
+      const clusterableArticles: ClusterableArticle[] = [];
+      for (const item of preparedArticles) {
+        const saved = persistedArticleByUrl.get(item.art.canonicalUrl);
+        const savedId = saved?.id || item.articleUuid;
+        const isNew = saved ? saved.isNew : true;
         if (isNew) articlesPersisted++;
 
-        const matchedEnts = matchCompiledEntities(`${art.title} • ${art.description || ''}`, entityMatchers);
+        const matchedEnts = matchCompiledEntities(
+          `${item.art.title} • ${item.art.description || ''}`,
+          entityMatchers
+        );
         clusterableArticles.push({
           id: savedId,
-          title: art.title,
-          description: art.description || '',
-          url: art.url,
-          canonicalUrl: art.canonicalUrl,
-          sourceName: art.sourceName,
-          domain: art.domain,
-          author: art.author,
-          imageUrl: art.imageUrl,
-          publishedAt: art.publishedAt || new Date().toISOString(),
-          category: art.category,
-          topicSlug: art.topicSlug,
+          title: item.art.title,
+          description: item.art.description || '',
+          url: item.art.url,
+          canonicalUrl: item.art.canonicalUrl,
+          sourceName: item.art.sourceName,
+          domain: item.art.domain,
+          author: item.art.author,
+          imageUrl: item.art.imageUrl,
+          publishedAt: item.art.publishedAt || new Date().toISOString(),
+          category: item.art.category,
+          topicSlug: item.art.topicSlug,
           entityIds: matchedEnts,
-          contentHash: art.contentHash,
-          dedupFingerprint: art.dedupFingerprint,
-          factualSignature: art.factualSignature,
-          sourceAuthority: srcInfo?.authority || 80,
+          contentHash: item.art.contentHash,
+          dedupFingerprint: item.art.dedupFingerprint,
+          factualSignature: item.art.factualSignature,
+          sourceAuthority: item.srcInfo?.authority || 80,
           isNewArticle: isNew,
         });
       }
 
       // 5. Prefetch em lote com janela temporal explícita dos eventos recentes do banco para Cross-Batch Clustering (M02 + M11)
       const existingDbEvents: CandidateDbEvent[] = [];
-      await q(`SAVEPOINT sp_prefetch_db_events`);
-      try {
+      const runPrefetchEventsV26 = async () => {
         const dbEvRes = await q(
           `SELECT
              e.id, e.title, e.slug, e.summary, e.why_it_matters, e.status,
@@ -1222,9 +1505,9 @@ export async function runServerSideIngestion(options?: {
             enrichmentProvider: r.enrichment_provider || null,
           });
         }
-        await q(`RELEASE SAVEPOINT sp_prefetch_db_events`);
-      } catch {
-        await q(`ROLLBACK TO SAVEPOINT sp_prefetch_db_events`);
+      };
+
+      const runPrefetchEventsLegacy = async () => {
         const legacyEvRes = await q(
           `SELECT
              e.id, e.title, e.slug, e.summary, e.why_it_matters, e.status,
@@ -1277,6 +1560,20 @@ export async function runServerSideIngestion(options?: {
             factualSignature: extractFactualSignature(`${r.title} ${r.summary || ''}`),
           });
         }
+      };
+
+      if (schemaKnown) {
+        if (hasEventV26Cols) await runPrefetchEventsV26();
+        else await runPrefetchEventsLegacy();
+      } else {
+        await q(`SAVEPOINT sp_prefetch_db_events`);
+        try {
+          await runPrefetchEventsV26();
+          await q(`RELEASE SAVEPOINT sp_prefetch_db_events`);
+        } catch {
+          await q(`ROLLBACK TO SAVEPOINT sp_prefetch_db_events`);
+          await runPrefetchEventsLegacy();
+        }
       }
 
       // 6. M02 Clustering Cross-Batch + Lote + Detecção de Ambiguidade (com pré-filtragem M11)
@@ -1294,6 +1591,161 @@ export async function runServerSideIngestion(options?: {
       for (const cl of clusters) {
         topicCounts.set(cl.topicSlug, (topicCounts.get(cl.topicSlug) || 0) + 1);
       }
+
+      const pendingEventArticles: Array<{
+        eventId: string;
+        articleId: string;
+        similarityScore: number;
+        isPrimary: boolean;
+      }> = [];
+      const pendingEventTopics: Array<{ eventId: string; topicId: string }> = [];
+      const pendingEntityLinks: Array<{
+        eventId: string;
+        entityIds: string[];
+        errorPrefix: 'ENTITY_HEAL_FAILED' | 'ENTITY_LINK_FAILED';
+      }> = [];
+      const pendingNewEvents: Array<{
+        eventUuid: string;
+        title: string;
+        eventSlug: string;
+        summary: string;
+        whyItMatters: string;
+        legacyStatus: LegacyEventStatus;
+        relevanceScore: number;
+        primaryArticleId: string;
+        totalArticleCount: number;
+        publishedAt: Date;
+        keyPointsJson: string;
+        enrichmentStatus: string;
+        editorialState: EditorialLifecycleState;
+        whatHappened: string;
+        whatChanged: string | null;
+        confidenceScore: number;
+        sourceDiversityCount: number;
+        breakdownJson: string;
+        historyJson: string;
+        enrichmentProvider: string;
+        lastFactChangeAt: Date;
+      }> = [];
+
+      const flushEventArticlesBatch = async (
+        items: Array<{ eventId: string; articleId: string; similarityScore: number; isPrimary: boolean }>
+      ) => {
+        for (let i = 0; i < items.length; i += 100) {
+          const chunk = items.slice(i, i + 100);
+          const placeholders: string[] = [];
+          const params: any[] = [];
+          let pIdx = 1;
+          for (const it of chunk) {
+            placeholders.push(`($${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, NOW())`);
+            params.push(it.eventId, it.articleId, it.similarityScore, it.isPrimary);
+          }
+          await q(
+            `INSERT INTO public.event_articles (event_id, article_id, similarity_score, is_primary, created_at)
+             VALUES ${placeholders.join(', ')}
+             ON CONFLICT (event_id, article_id) DO UPDATE SET
+               similarity_score = EXCLUDED.similarity_score`,
+            params
+          );
+        }
+      };
+
+      const flushEventTopicsBatch = async (items: Array<{ eventId: string; topicId: string }>) => {
+        for (let i = 0; i < items.length; i += 100) {
+          const chunk = items.slice(i, i + 100);
+          const placeholders: string[] = [];
+          const params: any[] = [];
+          let pIdx = 1;
+          for (const it of chunk) {
+            placeholders.push(`($${pIdx++}, $${pIdx++})`);
+            params.push(it.eventId, it.topicId);
+          }
+          await q(
+            `INSERT INTO public.event_topics (event_id, topic_id)
+             VALUES ${placeholders.join(', ')}
+             ON CONFLICT (event_id, topic_id) DO NOTHING`,
+            params
+          );
+        }
+      };
+
+      const flushNewEventsBatch = async (rows: typeof pendingNewEvents) => {
+        for (let i = 0; i < rows.length; i += 25) {
+          const chunk = rows.slice(i, i + 25);
+          const placeholders: string[] = [];
+          const params: any[] = [];
+          let pIdx = 1;
+          if (hasEventV26Cols) {
+            for (const ev of chunk) {
+              placeholders.push(
+                `($${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, NOW(), NOW(), $${pIdx++}, NOW(), NOW(), $${pIdx++}::jsonb, 1, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}::jsonb, $${pIdx++}::jsonb, $${pIdx++}, $${pIdx++})`
+              );
+              params.push(
+                ev.eventUuid,
+                ev.title,
+                ev.eventSlug,
+                ev.summary,
+                ev.whyItMatters,
+                ev.legacyStatus,
+                ev.relevanceScore,
+                ev.primaryArticleId,
+                ev.totalArticleCount,
+                ev.publishedAt,
+                ev.keyPointsJson,
+                ev.enrichmentStatus,
+                ev.editorialState,
+                ev.whatHappened,
+                ev.whatChanged,
+                ev.confidenceScore,
+                ev.sourceDiversityCount,
+                ev.breakdownJson,
+                ev.historyJson,
+                ev.enrichmentProvider,
+                ev.lastFactChangeAt
+              );
+            }
+            await q(
+              `INSERT INTO public.events (
+                id, title, slug, summary, why_it_matters, status, relevance_score,
+                primary_article_id, article_count, first_seen_at, last_updated_at,
+                published_at, created_at, updated_at, key_points, revision, enrichment_status,
+                editorial_state, what_happened, what_changed, confidence_score,
+                source_diversity_count, relevance_breakdown, update_history,
+                enrichment_provider, last_fact_change_at
+              ) VALUES ${placeholders.join(', ')}`,
+              params
+            );
+          } else {
+            for (const ev of chunk) {
+              placeholders.push(
+                `($${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, $${pIdx++}, NOW(), NOW(), $${pIdx++}, NOW(), NOW(), $${pIdx++}::jsonb, 1, $${pIdx++})`
+              );
+              params.push(
+                ev.eventUuid,
+                ev.title,
+                ev.eventSlug,
+                ev.summary,
+                ev.whyItMatters,
+                ev.legacyStatus,
+                ev.relevanceScore,
+                ev.primaryArticleId,
+                ev.totalArticleCount,
+                ev.publishedAt,
+                ev.keyPointsJson,
+                ev.enrichmentStatus
+              );
+            }
+            await q(
+              `INSERT INTO public.events (
+                id, title, slug, summary, why_it_matters, status, relevance_score,
+                primary_article_id, article_count, first_seen_at, last_updated_at,
+                published_at, created_at, updated_at, key_points, revision, enrichment_status
+              ) VALUES ${placeholders.join(', ')}`,
+              params
+            );
+          }
+        }
+      };
 
       // 7. M03 Lifecycle + M04 Score Global + M05/M06 Síntese + Persistência Atômica
       for (const cl of clusters) {
@@ -1325,7 +1777,7 @@ export async function runServerSideIngestion(options?: {
         });
 
         // Se evento existente e nenhuma mudança material ocorreu:
-        // - Ainda vincula event_articles para novas fontes repetitivas sem poluir revision/outbox
+        // - Ainda vincula event_articles em lote único sem poluir revision/outbox
         // - Backfill automático de entidades caso o evento estivesse sem vínculos
         // - Atualiza estado passivo se STABILIZED/CLOSED
         if (cl.existingDbEvent && !lifecycle.hasMaterialChange) {
@@ -1333,54 +1785,85 @@ export async function runServerSideIngestion(options?: {
           const unlinkedNewItems = cl.articles.filter((item) => !prevArtIds.has(item.article.id));
           if (unlinkedNewItems.length > 0) {
             for (const item of unlinkedNewItems) {
-              await q(
-                `INSERT INTO public.event_articles (event_id, article_id, similarity_score, is_primary, created_at)
-                 VALUES ($1, $2, $3, false, NOW())
-                 ON CONFLICT (event_id, article_id) DO NOTHING`,
-                [eventUuid, item.article.id, item.similarityScore]
-              );
+              pendingEventArticles.push({
+                eventId: eventUuid,
+                articleId: item.article.id,
+                similarityScore: item.similarityScore,
+                isPrimary: false,
+              });
             }
-            await q(`SAVEPOINT sp_non_material_counts`);
-            try {
-              await q(
-                `UPDATE public.events
-                    SET article_count = $2,
-                        source_diversity_count = $3,
-                        updated_at = NOW()
-                  WHERE id = $1`,
-                [eventUuid, lifecycle.totalArticleCount, lifecycle.sourceDiversityCount]
-              );
-              await q(`RELEASE SAVEPOINT sp_non_material_counts`);
-            } catch {
-              await q(`ROLLBACK TO SAVEPOINT sp_non_material_counts`);
-              await q(`UPDATE public.events SET article_count = $2, updated_at = NOW() WHERE id = $1`, [
-                eventUuid,
-                lifecycle.totalArticleCount,
-              ]);
+
+            if (schemaKnown) {
+              if (hasSourceDiversityCol) {
+                await q(
+                  `UPDATE public.events
+                      SET article_count = $2,
+                          source_diversity_count = $3,
+                          updated_at = NOW()
+                    WHERE id = $1`,
+                  [eventUuid, lifecycle.totalArticleCount, lifecycle.sourceDiversityCount]
+                );
+              } else {
+                await q(`UPDATE public.events SET article_count = $2, updated_at = NOW() WHERE id = $1`, [
+                  eventUuid,
+                  lifecycle.totalArticleCount,
+                ]);
+              }
+            } else {
+              await q(`SAVEPOINT sp_non_material_counts`);
+              try {
+                await q(
+                  `UPDATE public.events
+                      SET article_count = $2,
+                          source_diversity_count = $3,
+                          updated_at = NOW()
+                    WHERE id = $1`,
+                  [eventUuid, lifecycle.totalArticleCount, lifecycle.sourceDiversityCount]
+                );
+                await q(`RELEASE SAVEPOINT sp_non_material_counts`);
+              } catch {
+                await q(`ROLLBACK TO SAVEPOINT sp_non_material_counts`);
+                await q(`UPDATE public.events SET article_count = $2, updated_at = NOW() WHERE id = $1`, [
+                  eventUuid,
+                  lifecycle.totalArticleCount,
+                ]);
+              }
             }
           }
 
           if (cl.existingDbEvent.entityIds.length === 0 && cl.entityIds.length > 0) {
-            await q(`SAVEPOINT sp_entity_heal`);
-            try {
-              entityLinksCreated += await linkEventEntities((sql, p) => q(sql, p), eventUuid, cl.entityIds);
-              await q(`RELEASE SAVEPOINT sp_entity_heal`);
-            } catch {
-              await q(`ROLLBACK TO SAVEPOINT sp_entity_heal`);
-            }
+            pendingEntityLinks.push({
+              eventId: eventUuid,
+              entityIds: cl.entityIds,
+              errorPrefix: 'ENTITY_HEAL_FAILED',
+            });
           }
 
           eventsUnchanged++;
           if (lifecycle.editorialState !== cl.existingDbEvent.editorialState) {
-            await q(`SAVEPOINT sp_passive_state_update`);
-            try {
-              await q(
-                `UPDATE public.events SET status = $2, editorial_state = $3, updated_at = NOW() WHERE id = $1`,
-                [eventUuid, lifecycle.legacyStatus, lifecycle.editorialState]
-              );
-              await q(`RELEASE SAVEPOINT sp_passive_state_update`);
-            } catch {
-              await q(`ROLLBACK TO SAVEPOINT sp_passive_state_update`);
+            if (schemaKnown) {
+              if (hasEventV26Cols) {
+                await q(
+                  `UPDATE public.events SET status = $2, editorial_state = $3, updated_at = NOW() WHERE id = $1`,
+                  [eventUuid, lifecycle.legacyStatus, lifecycle.editorialState]
+                );
+              } else {
+                await q(
+                  `UPDATE public.events SET status = $2, updated_at = NOW() WHERE id = $1`,
+                  [eventUuid, lifecycle.legacyStatus]
+                );
+              }
+            } else {
+              await q(`SAVEPOINT sp_passive_state_update`);
+              try {
+                await q(
+                  `UPDATE public.events SET status = $2, editorial_state = $3, updated_at = NOW() WHERE id = $1`,
+                  [eventUuid, lifecycle.legacyStatus, lifecycle.editorialState]
+                );
+                await q(`RELEASE SAVEPOINT sp_passive_state_update`);
+              } catch {
+                await q(`ROLLBACK TO SAVEPOINT sp_passive_state_update`);
+              }
             }
           }
           continue;
@@ -1410,83 +1893,116 @@ export async function runServerSideIngestion(options?: {
         const historyJson = JSON.stringify(lifecycle.updateHistory);
         const enrichmentStatus = structured.enrichmentProvider === 'nvidia_nim_hybrid' ? 'COMPLETED' : 'PENDING';
 
+        const insertEventV26 = async () => {
+          await q(
+            `INSERT INTO public.events (
+              id, title, slug, summary, why_it_matters, status, relevance_score,
+              primary_article_id, article_count, first_seen_at, last_updated_at,
+              published_at, created_at, updated_at, key_points, revision, enrichment_status,
+              editorial_state, what_happened, what_changed, confidence_score,
+              source_diversity_count, relevance_breakdown, update_history,
+              enrichment_provider, last_fact_change_at
+            ) VALUES (
+              $1, $2, $3, $4, $5, $6, $7,
+              $8, $9, NOW(), NOW(),
+              $10, NOW(), NOW(), $11::jsonb, 1, $12,
+              $13, $14, $15, $16,
+              $17, $18::jsonb, $19::jsonb,
+              $20, $21
+            )`,
+            [
+              eventUuid,
+              structured.title,
+              eventSlug,
+              structured.summary,
+              structured.whyItMatters,
+              lifecycle.legacyStatus,
+              scoreBreakdown.total,
+              primary.id,
+              lifecycle.totalArticleCount,
+              primary.publishedAt ? new Date(primary.publishedAt) : new Date(),
+              keyPointsJson,
+              enrichmentStatus,
+              lifecycle.editorialState,
+              structured.whatHappened,
+              lifecycle.whatChanged,
+              cl.confidenceScore,
+              lifecycle.sourceDiversityCount,
+              breakdownJson,
+              historyJson,
+              structured.enrichmentProvider,
+              lifecycle.lastFactChangeAt ? new Date(lifecycle.lastFactChangeAt) : new Date(),
+            ]
+          );
+        };
+
+        const insertEventLegacy = async () => {
+          await q(
+            `INSERT INTO public.events (
+              id, title, slug, summary, why_it_matters, status, relevance_score,
+              primary_article_id, article_count, first_seen_at, last_updated_at,
+              published_at, created_at, updated_at, key_points, revision, enrichment_status
+            ) VALUES (
+              $1, $2, $3, $4, $5, $6, $7,
+              $8, $9, NOW(), NOW(),
+              $10, NOW(), NOW(), $11::jsonb, 1, $12
+            )`,
+            [
+              eventUuid,
+              structured.title,
+              eventSlug,
+              structured.summary,
+              structured.whyItMatters,
+              lifecycle.legacyStatus,
+              scoreBreakdown.total,
+              primary.id,
+              lifecycle.totalArticleCount,
+              primary.publishedAt ? new Date(primary.publishedAt) : new Date(),
+              keyPointsJson,
+              enrichmentStatus,
+            ]
+          );
+        };
+
         if (!cl.existingDbEvent) {
-          await q(`SAVEPOINT sp_insert_event_v26`);
-          try {
-            await q(
-              `INSERT INTO public.events (
-                id, title, slug, summary, why_it_matters, status, relevance_score,
-                primary_article_id, article_count, first_seen_at, last_updated_at,
-                published_at, created_at, updated_at, key_points, revision, enrichment_status,
-                editorial_state, what_happened, what_changed, confidence_score,
-                source_diversity_count, relevance_breakdown, update_history,
-                enrichment_provider, last_fact_change_at
-              ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7,
-                $8, $9, NOW(), NOW(),
-                $10, NOW(), NOW(), $11::jsonb, 1, $12,
-                $13, $14, $15, $16,
-                $17, $18::jsonb, $19::jsonb,
-                $20, $21
-              )`,
-              [
-                eventUuid,
-                structured.title,
-                eventSlug,
-                structured.summary,
-                structured.whyItMatters,
-                lifecycle.legacyStatus,
-                scoreBreakdown.total,
-                primary.id,
-                lifecycle.totalArticleCount,
-                primary.publishedAt ? new Date(primary.publishedAt) : new Date(),
-                keyPointsJson,
-                enrichmentStatus,
-                lifecycle.editorialState,
-                structured.whatHappened,
-                lifecycle.whatChanged,
-                cl.confidenceScore,
-                lifecycle.sourceDiversityCount,
-                breakdownJson,
-                historyJson,
-                structured.enrichmentProvider,
-                lifecycle.lastFactChangeAt ? new Date(lifecycle.lastFactChangeAt) : new Date(),
-              ]
-            );
-            await q(`RELEASE SAVEPOINT sp_insert_event_v26`);
-          } catch {
-            await q(`ROLLBACK TO SAVEPOINT sp_insert_event_v26`);
-            await q(
-              `INSERT INTO public.events (
-                id, title, slug, summary, why_it_matters, status, relevance_score,
-                primary_article_id, article_count, first_seen_at, last_updated_at,
-                published_at, created_at, updated_at, key_points, revision, enrichment_status
-              ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7,
-                $8, $9, NOW(), NOW(),
-                $10, NOW(), NOW(), $11::jsonb, 1, $12
-              )`,
-              [
-                eventUuid,
-                structured.title,
-                eventSlug,
-                structured.summary,
-                structured.whyItMatters,
-                lifecycle.legacyStatus,
-                scoreBreakdown.total,
-                primary.id,
-                lifecycle.totalArticleCount,
-                primary.publishedAt ? new Date(primary.publishedAt) : new Date(),
-                keyPointsJson,
-                enrichmentStatus,
-              ]
-            );
+          if (schemaKnown) {
+            pendingNewEvents.push({
+              eventUuid,
+              title: structured.title,
+              eventSlug,
+              summary: structured.summary,
+              whyItMatters: structured.whyItMatters,
+              legacyStatus: lifecycle.legacyStatus,
+              relevanceScore: scoreBreakdown.total,
+              primaryArticleId: primary.id,
+              totalArticleCount: lifecycle.totalArticleCount,
+              publishedAt: primary.publishedAt ? new Date(primary.publishedAt) : new Date(),
+              keyPointsJson,
+              enrichmentStatus,
+              editorialState: lifecycle.editorialState,
+              whatHappened: structured.whatHappened,
+              whatChanged: lifecycle.whatChanged,
+              confidenceScore: cl.confidenceScore,
+              sourceDiversityCount: lifecycle.sourceDiversityCount,
+              breakdownJson,
+              historyJson,
+              enrichmentProvider: structured.enrichmentProvider,
+              lastFactChangeAt: lifecycle.lastFactChangeAt ? new Date(lifecycle.lastFactChangeAt) : new Date(),
+            });
+          } else {
+            await q(`SAVEPOINT sp_insert_event_v26`);
+            try {
+              await insertEventV26();
+              await q(`RELEASE SAVEPOINT sp_insert_event_v26`);
+            } catch {
+              await q(`ROLLBACK TO SAVEPOINT sp_insert_event_v26`);
+              await insertEventLegacy();
+            }
           }
           eventsCreated++;
         } else {
           const effectiveScore = Math.max(cl.existingDbEvent.relevanceScore, scoreBreakdown.total);
-          await q(`SAVEPOINT sp_update_event_v26`);
-          try {
+          const updateEventV26 = async () => {
             await q(
               `UPDATE public.events SET
                 article_count = $2,
@@ -1526,9 +2042,9 @@ export async function runServerSideIngestion(options?: {
                 lifecycle.lastFactChangeAt ? new Date(lifecycle.lastFactChangeAt) : new Date(),
               ]
             );
-            await q(`RELEASE SAVEPOINT sp_update_event_v26`);
-          } catch {
-            await q(`ROLLBACK TO SAVEPOINT sp_update_event_v26`);
+          };
+
+          const updateEventLegacy = async () => {
             await q(
               `UPDATE public.events SET
                 article_count = $2,
@@ -1550,32 +2066,37 @@ export async function runServerSideIngestion(options?: {
                 effectiveScore,
               ]
             );
+          };
+
+          if (schemaKnown) {
+            if (hasEventV26Cols) await updateEventV26();
+            else await updateEventLegacy();
+          } else {
+            await q(`SAVEPOINT sp_update_event_v26`);
+            try {
+              await updateEventV26();
+              await q(`RELEASE SAVEPOINT sp_update_event_v26`);
+            } catch {
+              await q(`ROLLBACK TO SAVEPOINT sp_update_event_v26`);
+              await updateEventLegacy();
+            }
           }
           eventsUpdated++;
         }
 
-        // Vincula artigos ao evento
+        // Acumula vínculos de artigos e tópicos para persistência em lote
         for (const item of cl.articles) {
-          const isPrimary = !cl.existingDbEvent && item.isPrimary;
-          await q(
-            `INSERT INTO public.event_articles (event_id, article_id, similarity_score, is_primary, created_at)
-             VALUES ($1, $2, $3, $4, NOW())
-             ON CONFLICT (event_id, article_id) DO UPDATE SET
-               similarity_score = EXCLUDED.similarity_score`,
-            [eventUuid, item.article.id, item.similarityScore, isPrimary]
-          );
+          pendingEventArticles.push({
+            eventId: eventUuid,
+            articleId: item.article.id,
+            similarityScore: item.similarityScore,
+            isPrimary: !cl.existingDbEvent && item.isPrimary,
+          });
         }
 
-        // Vincula tópico real (sempre mantendo event_topics válido)
         const realTopicId = topicMap.get(cl.topicSlug) || generateDeterministicUuidV5(`topic:${cl.topicSlug}`);
-        await q(
-          `INSERT INTO public.event_topics (event_id, topic_id)
-           VALUES ($1, $2)
-           ON CONFLICT (event_id, topic_id) DO NOTHING`,
-          [eventUuid, realTopicId]
-        );
+        pendingEventTopics.push({ eventId: eventUuid, topicId: realTopicId });
 
-        // Vincula entidades reais
         const allEntityIds = Array.from(
           new Set([
             ...cl.entityIds,
@@ -1583,13 +2104,11 @@ export async function runServerSideIngestion(options?: {
           ])
         );
         if (allEntityIds.length > 0) {
-          await q(`SAVEPOINT sp_event_entities`);
-          try {
-            entityLinksCreated += await linkEventEntities((sql, p) => q(sql, p), eventUuid, allEntityIds);
-            await q(`RELEASE SAVEPOINT sp_event_entities`);
-          } catch {
-            await q(`ROLLBACK TO SAVEPOINT sp_event_entities`);
-          }
+          pendingEntityLinks.push({
+            eventId: eventUuid,
+            entityIds: allEntityIds,
+            errorPrefix: 'ENTITY_LINK_FAILED',
+          });
         }
 
         // Outbox apenas se novelty gate liberou notificação
@@ -1613,6 +2132,29 @@ export async function runServerSideIngestion(options?: {
             eventRevision: lifecycle.revision,
             significantChangeReason: lifecycle.significantChangeReason,
           });
+        }
+      }
+
+      // Flush em lote respeitando FKs: events -> event_articles -> event_topics -> event_entities
+      if (pendingNewEvents.length > 0) {
+        await flushNewEventsBatch(pendingNewEvents);
+      }
+      if (pendingEventArticles.length > 0) {
+        await flushEventArticlesBatch(pendingEventArticles);
+      }
+      if (pendingEventTopics.length > 0) {
+        await flushEventTopicsBatch(pendingEventTopics);
+      }
+      for (const entItem of pendingEntityLinks) {
+        await q(`SAVEPOINT sp_event_entities`);
+        try {
+          entityLinksCreated += await linkEventEntities((sql, p) => q(sql, p), entItem.eventId, entItem.entityIds);
+          await q(`RELEASE SAVEPOINT sp_event_entities`);
+        } catch (entErr: any) {
+          await q(`ROLLBACK TO SAVEPOINT sp_event_entities`);
+          entityLinkErrors.push(
+            `${entItem.errorPrefix} (${entItem.eventId}): ${sanitizeProviderErrorMessage(entErr?.message || String(entErr))}`
+          );
         }
       }
 
@@ -1723,6 +2265,8 @@ export async function runServerSideIngestion(options?: {
       eventsUpdated,
       sourcesUpserted,
       entityLinksCreated,
+      entityDiagnostics,
+      ...(entityLinkErrors.length > 0 ? { entityLinkErrors } : {}),
       outboxEnqueued,
       notificationsCreated: 0,
       duplicatesRemoved: totalDuplicatesRemoved,

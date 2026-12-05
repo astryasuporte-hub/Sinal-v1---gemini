@@ -2,10 +2,12 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * FatosBR V2.6.1 — Admin Intelligence Center UI (M10)
- * Painel operacional para qualidade editorial, convergência multi-fonte,
- * cobertura de entidades, telemetria histórica vs V2.6+, benchmark supervisionado
- * e simulação Dry-Run 100% segura (zero escrita).
+ * FatosBR V2.6.1.1 — Admin Intelligence Center UI
+ * Painel operacional em 4 seções claras:
+ * 1. Qualidade Editorial (eventos, convergência multi-fonte, cobertura de entidades, duplicatas)
+ * 2. Benchmark Verificável (VERIFIED / STALE / NOT_EXECUTED, matriz de confusão e hashes SHA-256)
+ * 3. Provedores de Notícias & Resiliência (status HEALTHY / COOLDOWN / DEGRADED, 429 e fallback)
+ * 4. Diagnóstico & Alertas Acionáveis + Fila Segura de Revisão + Dry-Run 100% Zero Escrita
  */
 
 import React, { useEffect, useState, useCallback } from 'react';
@@ -23,13 +25,36 @@ import {
   Play,
   Database,
   Award,
+  Activity,
+  Radio,
 } from 'lucide-react';
 import {
   adminService,
   IntelligenceOpsSnapshotDto,
   IntelligenceReviewItemDto,
   IntelligenceDryRunResultDto,
+  ProviderHealthItemDto,
 } from '../services/adminService';
+
+function formatShortDateTime(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function getProviderBadgeStyle(state: ProviderHealthItemDto['state']): string {
+  if (state === 'HEALTHY') return 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300';
+  if (state === 'COOLDOWN') return 'bg-amber-950/50 border-amber-700/60 text-amber-300';
+  if (state === 'DEGRADED') return 'bg-red-950/50 border-red-700/60 text-red-300';
+  return 'bg-zinc-900 border-zinc-800 text-zinc-500';
+}
 
 export const AdminIntelligencePanel: React.FC = () => {
   const [snapshot, setSnapshot] = useState<IntelligenceOpsSnapshotDto | null>(null);
@@ -114,16 +139,27 @@ export const AdminIntelligencePanel: React.FC = () => {
         ).toFixed(1)
       : '0.0';
 
+  const dryRunDecisions = dryRunResult?.dryRunPreview?.decisions || [];
+  const dryRunClusters = dryRunResult?.dryRunPreview?.clusters || [];
+  const dryRunUnchanged =
+    dryRunResult?.dryRunPreview?.wouldKeepUnchanged ??
+    dryRunResult?.dryRunPreview?.wouldLeaveUnchanged ??
+    dryRunResult?.eventsUnchanged ??
+    0;
+
+  const benchStatus = snapshot?.benchmarkStatus;
+  const bench = snapshot?.benchmarkSummary;
+
   return (
     <div className="space-y-6">
       <div className="p-5 rounded-2xl bg-[#0e1320] border border-[#182136] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-white font-semibold text-base">
             <Sparkles className="w-5 h-5 text-emerald-400" />
-            <span>Intelligence Engine V2.6.1 — Saúde Editorial & Convergência</span>
+            <span>Intelligence Engine V2.6.1.1 — Qualidade, Convergência & Resiliência</span>
           </div>
           <p className="text-xs text-zinc-400">
-            Separação clara entre Catálogo Histórico Total e Telemetria V2.6+ (pós-migração), com simulação Dry-Run segura e fila editorial sem merge destrutivo.
+            Qualidade editorial, benchmark verificável por hash SHA-256, saúde de provedores (HTTP 429/cooldown) e simulação Dry-Run sem escrita.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -199,8 +235,7 @@ export const AdminIntelligencePanel: React.FC = () => {
             <div className="p-2.5 rounded-xl bg-zinc-950/70 border border-zinc-800">
               <div className="text-[10px] font-mono text-zinc-400">ATUALIZARIA / INALT.</div>
               <div className="text-sm font-bold text-sky-300 tabular-nums">
-                {dryRunResult.dryRunPreview?.wouldUpdateEvents ?? dryRunResult.eventsUpdated} /{' '}
-                {dryRunResult.dryRunPreview?.wouldKeepUnchanged ?? dryRunResult.eventsUnchanged}
+                {dryRunResult.dryRunPreview?.wouldUpdateEvents ?? dryRunResult.eventsUpdated} / {dryRunUnchanged}
               </div>
             </div>
             <div className="p-2.5 rounded-xl bg-zinc-950/70 border border-zinc-800">
@@ -216,9 +251,10 @@ export const AdminIntelligencePanel: React.FC = () => {
               </div>
             </div>
           </div>
-          {dryRunResult.dryRunPreview && dryRunResult.dryRunPreview.decisions.length > 0 && (
+
+          {dryRunDecisions.length > 0 ? (
             <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
-              {dryRunResult.dryRunPreview.decisions.slice(0, 8).map((d) => (
+              {dryRunDecisions.slice(0, 8).map((d) => (
                 <div
                   key={d.clusterKey}
                   className="text-xs p-2 rounded-lg bg-zinc-950/70 border border-zinc-800/80 flex flex-wrap items-center justify-between gap-2"
@@ -231,114 +267,296 @@ export const AdminIntelligencePanel: React.FC = () => {
                 </div>
               ))}
             </div>
-          )}
+          ) : dryRunClusters.length > 0 ? (
+            <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+              {dryRunClusters.slice(0, 8).map((c, idx) => (
+                <div
+                  key={`${c.title}-${idx}`}
+                  className="text-xs p-2 rounded-lg bg-zinc-950/70 border border-zinc-800/80 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="text-zinc-200 truncate max-w-md">{c.title}</span>
+                  <span className="text-[11px] font-mono text-zinc-400">
+                    {c.action} · {c.editorialState} · {c.articleCount} art(s) · conf{' '}
+                    {(c.confidenceScore * 100).toFixed(0)}%
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : null}
         </div>
       )}
 
       {snapshot && (
         <>
-          {/* Distinção Histórica vs Execuções V2.6+ */}
-          <div className="p-3.5 rounded-xl bg-[#0e1320] border border-[#182136] flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2 text-zinc-300">
-              <Database className="w-4 h-4 text-sky-400 shrink-0" />
-              <span>
-                <strong className="text-white">Escopo Histórico:</strong> {snapshot.catalogTotals.totalEvents} eventos e{' '}
-                {snapshot.catalogTotals.totalArticles} matérias acumuladas no catálogo ·{' '}
-                <strong className="text-emerald-300">Telemetria V2.6+ (24h):</strong>{' '}
-                {snapshot.runsSummary24h.runs24h} execuções canônicas registradas
-              </span>
-            </div>
-            {snapshot.benchmarkSummary && (
-              <div className="inline-flex items-center gap-1.5 text-[11px] font-mono text-emerald-300 bg-emerald-950/40 border border-emerald-800/50 px-2.5 py-1 rounded-lg">
-                <Award className="w-3.5 h-3.5" />
+          {/* SEÇÃO 1 — QUALIDADE EDITORIAL */}
+          <div className="space-y-3">
+            <div className="p-3.5 rounded-xl bg-[#0e1320] border border-[#182136] flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2 text-zinc-300">
+                <Database className="w-4 h-4 text-sky-400 shrink-0" />
                 <span>
-                  Benchmark {snapshot.benchmarkSummary.datasetVersion} ({snapshot.benchmarkSummary.totalPairs} pares): F1{' '}
-                  {snapshot.benchmarkSummary.f1Pct}% · Precision {snapshot.benchmarkSummary.precisionPct}% · False Merge{' '}
-                  {snapshot.benchmarkSummary.falseMergeRatePct}%
+                  <strong className="text-white">1. Qualidade Editorial · Escopo Histórico:</strong>{' '}
+                  {snapshot.catalogTotals.totalEvents} eventos e {snapshot.catalogTotals.totalArticles} matérias ·{' '}
+                  <strong className="text-emerald-300">Telemetria V2.6+ (24h):</strong>{' '}
+                  {snapshot.runsSummary24h.runs24h} execuções canônicas
                 </span>
               </div>
+              <span className="text-[11px] font-mono text-zinc-500">
+                Atualizado: {formatShortDateTime(snapshot.generatedAt)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
+              <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
+                <div className="text-[11px] font-mono uppercase text-zinc-400">Eventos (24h / Histórico)</div>
+                <div className="text-xl font-bold text-white tabular-nums">
+                  {snapshot.catalogTotals.eventsLast24h} / {snapshot.catalogTotals.totalEvents}
+                </div>
+                <div className="text-[11px] text-zinc-500">
+                  {snapshot.catalogTotals.totalArticles} matérias persistidas
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
+                <div className="text-[11px] font-mono uppercase text-zinc-400">Convergência Multi-Fonte</div>
+                <div className="text-xl font-bold text-white tabular-nums">
+                  {snapshot.catalogTotals.avgSourcesPerEvent}{' '}
+                  <span className="text-xs font-normal text-zinc-400">média</span>
+                </div>
+                <div className="text-[11px] text-zinc-500">
+                  {snapshot.catalogTotals.multiSourceEvents ?? 0} multi-fonte ({multiSourcePct}%) · 0-fonte:{' '}
+                  {snapshot.catalogTotals.zeroSourceEvents}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
+                <div className="text-[11px] font-mono uppercase text-zinc-400">Cobertura de Entidades</div>
+                <div className="text-xl font-bold text-sky-300 tabular-nums">
+                  {snapshot.catalogTotals.entityLinkCoveragePct ?? 0}%
+                </div>
+                <div className="text-[11px] text-zinc-500">
+                  {snapshot.catalogTotals.totalEntityLinks} vínculos ·{' '}
+                  {snapshot.catalogTotals.eventsWithoutEntityLinks ?? 0} sem entidade
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
+                <div className="text-[11px] font-mono uppercase text-zinc-400">Duplicatas Barradas (24h)</div>
+                <div className="text-xl font-bold text-emerald-400 tabular-nums">
+                  {snapshot.runsSummary24h.duplicatesRemoved24h}
+                </div>
+                <div className="text-[11px] text-zinc-500">
+                  {snapshot.runsSummary24h.runs24h} exec. · {snapshot.runsSummary24h.avgSqlQueries24h ?? 0} SQL ·{' '}
+                  {snapshot.runsSummary24h.avgDurationMs24h}ms
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
+                <div className="text-[11px] font-mono uppercase text-zinc-400">Fila Ambígua & IA (24h)</div>
+                <div className="text-xl font-bold text-amber-300 tabular-nums">
+                  {snapshot.catalogTotals.pendingReviews}
+                </div>
+                <div className="text-[11px] text-zinc-500">
+                  IA 24h: {snapshot.runsSummary24h.aiCalls24h} calls ({snapshot.runsSummary24h.aiFailures24h} fallbacks)
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* SEÇÃO 2 — BENCHMARK VERIFICÁVEL (SEM NÚMEROS HARDCODED) */}
+          <div className="p-5 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Award className="w-4 h-4 text-emerald-400" />
+                <span>2. Benchmark Supervisionado Verificável</span>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono ${
+                  benchStatus?.status === 'VERIFIED'
+                    ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300'
+                    : benchStatus?.status === 'STALE'
+                      ? 'bg-amber-950/50 border-amber-700/60 text-amber-300'
+                      : 'bg-zinc-900 border-zinc-700 text-zinc-300'
+                }`}
+              >
+                {benchStatus?.status || (bench ? 'VERIFIED' : 'NOT_EXECUTED')}
+              </span>
+            </div>
+
+            {!bench ? (
+              <div className="p-4 rounded-xl bg-zinc-950/60 border border-zinc-800/80 text-xs text-zinc-300 space-y-1">
+                <div>{benchStatus?.message || 'Benchmark não executado ou não disponível.'}</div>
+                <div className="text-[11px] font-mono text-zinc-500">
+                  Execute: npx tsx scripts/run-intelligence-benchmark.ts
+                </div>
+              </div>
+            ) : (
+              <>
+                {benchStatus?.isStale && (
+                  <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-800/60 text-xs text-amber-200 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>
+                      Benchmark desatualizado ({benchStatus.staleReasons.join(', ')}). Reexecute{' '}
+                      <code className="font-mono">npx tsx scripts/run-intelligence-benchmark.ts</code>.
+                    </span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 text-xs">
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">F1 SCORE</div>
+                    <div className="text-base font-bold text-emerald-300 tabular-nums">{bench.f1Pct}%</div>
+                    <div className="text-[10px] text-zinc-500">Baseline: {bench.baselineF1Pct}%</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">PRECISION</div>
+                    <div className="text-base font-bold text-white tabular-nums">{bench.precisionPct}%</div>
+                    <div className="text-[10px] text-zinc-500">False Merge: {bench.falseMergeRatePct}%</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">RECALL</div>
+                    <div className="text-base font-bold text-sky-300 tabular-nums">{bench.recallPct}%</div>
+                    <div className="text-[10px] text-zinc-500">Baseline: {bench.baselineRecallPct}%</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">MATRIZ (TP / FP)</div>
+                    <div className="text-base font-bold text-white tabular-nums">
+                      {bench.confusionMatrix?.tp ?? 0} / {bench.confusionMatrix?.fp ?? 0}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      FN: {bench.confusionMatrix?.fn ?? 0} · TN: {bench.confusionMatrix?.tn ?? 0}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">DATASET</div>
+                    <div className="text-base font-bold text-white tabular-nums">
+                      {bench.datasetVersion} ({bench.totalPairs})
+                    </div>
+                    <div className="text-[10px] text-zinc-500">Erros: {bench.errorsCount ?? 0}</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                    <div className="text-[10px] font-mono text-zinc-400">INTEGRIDADE SHA</div>
+                    <div className="text-[11px] font-mono text-zinc-200 truncate">
+                      alg:{(bench.algorithmSha || '').slice(0, 10) || '—'}
+                    </div>
+                    <div className="text-[10px] font-mono text-zinc-500 truncate">
+                      ds:{(bench.datasetHash || '').slice(0, 10) || '—'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="text-[11px] font-mono text-zinc-500 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Versão motor: {bench.algorithmVersion || 'V2.6.1.1'} · Executado em:{' '}
+                    {formatShortDateTime(bench.executedAt)}
+                  </span>
+                  <span>
+                    Dup. residual: {bench.residualDuplicatesRatePct ?? 0}% · Ambíguos: {bench.ambiguousRatePct ?? 0}%
+                  </span>
+                </div>
+              </>
             )}
           </div>
 
-          {/* Métricas de Qualidade Editorial e Convergência */}
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
-            <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
-              <div className="text-[11px] font-mono uppercase text-zinc-400">Eventos (24h / Histórico)</div>
-              <div className="text-xl font-bold text-white tabular-nums">
-                {snapshot.catalogTotals.eventsLast24h} / {snapshot.catalogTotals.totalEvents}
+          {/* SEÇÃO 3 — PROVEDORES & RESILIÊNCIA (429 / COOLDOWN / FALLBACK) */}
+          <div className="p-5 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Radio className="w-4 h-4 text-sky-400" />
+                <span>3. Provedores de Notícias & Resiliência (HTTP 429 / Cooldown)</span>
               </div>
-              <div className="text-[11px] text-zinc-500">
-                {snapshot.catalogTotals.totalArticles} matérias persistidas
-              </div>
+              <span className="text-[11px] font-mono text-zinc-400">
+                NVIDIA NIM: {snapshot.environment.nvidiaConfigured ? 'Configurada' : 'Inativa (Fallback Determinístico)'}{' '}
+                · Falha 24h: {snapshot.runsSummary24h.failureRate24h}%
+              </span>
             </div>
 
-            <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
-              <div className="text-[11px] font-mono uppercase text-zinc-400">Convergência Multi-Fonte</div>
-              <div className="text-xl font-bold text-white tabular-nums">
-                {snapshot.catalogTotals.avgSourcesPerEvent} <span className="text-xs font-normal text-zinc-400">média</span>
-              </div>
-              <div className="text-[11px] text-zinc-500">
-                {snapshot.catalogTotals.multiSourceEvents ?? 0} multi-fonte ({multiSourcePct}%) · 0-fonte:{' '}
-                {snapshot.catalogTotals.zeroSourceEvents}
-              </div>
-            </div>
-
-            <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
-              <div className="text-[11px] font-mono uppercase text-zinc-400">Cobertura de Entidades</div>
-              <div className="text-xl font-bold text-sky-300 tabular-nums">
-                {snapshot.catalogTotals.entityLinkCoveragePct ?? 0}%
-              </div>
-              <div className="text-[11px] text-zinc-500">
-                {snapshot.catalogTotals.totalEntityLinks} vínculos ·{' '}
-                {snapshot.catalogTotals.eventsWithoutEntityLinks ?? 0} sem entidade
-              </div>
-            </div>
-
-            <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
-              <div className="text-[11px] font-mono uppercase text-zinc-400">Duplicatas Barradas (24h)</div>
-              <div className="text-xl font-bold text-emerald-400 tabular-nums">
-                {snapshot.runsSummary24h.duplicatesRemoved24h}
-              </div>
-              <div className="text-[11px] text-zinc-500">
-                {snapshot.runsSummary24h.runs24h} exec. · {snapshot.runsSummary24h.avgSqlQueries24h ?? 0} SQL ·{' '}
-                {snapshot.runsSummary24h.avgDurationMs24h}ms
-              </div>
-            </div>
-
-            <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-1">
-              <div className="text-[11px] font-mono uppercase text-zinc-400">Fila Ambígua & IA (24h)</div>
-              <div className="text-xl font-bold text-amber-300 tabular-nums">
-                {snapshot.catalogTotals.pendingReviews}
-              </div>
-              <div className="text-[11px] text-zinc-500">
-                IA 24h: {snapshot.runsSummary24h.aiCalls24h} calls ({snapshot.runsSummary24h.aiFailures24h} fallbacks)
-              </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {(['gnews', 'newsapi', 'worldnews'] as const).map((pid) => {
+                const ph = snapshot.providerHealth?.[pid];
+                const label = pid === 'gnews' ? 'GNews' : pid === 'newsapi' ? 'NewsAPI' : 'WorldNews';
+                const state = ph?.state || 'UNCONFIGURED';
+                return (
+                  <div key={pid} className="p-3.5 rounded-xl bg-zinc-950/70 border border-zinc-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-white">{label}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-md border text-[10px] font-mono ${getProviderBadgeStyle(state)}`}
+                      >
+                        {state}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 text-[11px] font-mono text-zinc-400">
+                      <div>
+                        <div className="text-[10px] text-zinc-500">MATÉRIAS</div>
+                        <div className="text-zinc-200">{ph?.articles24h ?? snapshot.providerUsage24h?.[pid] ?? 0}</div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-zinc-500">HTTP 429</div>
+                        <div className={ph && ph.rateLimited429_24h > 0 ? 'text-amber-300' : 'text-zinc-200'}>
+                          {ph?.rateLimited429_24h ?? 0}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-zinc-500">FALHAS / CACHE</div>
+                        <div className="text-zinc-200">
+                          {ph?.failures24h ?? 0} / {ph?.cacheHits24h ?? 0}
+                        </div>
+                      </div>
+                    </div>
+                    {ph?.state === 'COOLDOWN' && ph.nextAllowedAttemptAt && (
+                      <div className="text-[11px] font-mono text-amber-300 bg-amber-950/30 border border-amber-800/40 rounded-lg px-2 py-1">
+                        Cooldown até {formatShortDateTime(ph.nextAllowedAttemptAt)} ({ph.remainingCooldownSeconds}s)
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
 
-          {/* Provedores Configurados & Uso 24h (zero segredos) */}
-          <div className="p-4 rounded-2xl bg-[#0e1320] border border-[#182136] flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="font-mono uppercase text-[11px] text-zinc-400 mr-1">Sinais Server-Side:</span>
-              <span className={snapshot.environment.nvidiaConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
-                NVIDIA NIM: {snapshot.environment.nvidiaConfigured ? 'Configurada' : 'Inativa (Fallback Determinístico)'}
-              </span>
-              <span className="text-zinc-700">·</span>
-              <span className={snapshot.environment.gnewsConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
-                GNews: {snapshot.environment.gnewsConfigured ? 'Ativo' : 'Off'} ({snapshot.providerUsage24h?.gnews ?? 0}/24h)
-              </span>
-              <span className="text-zinc-700">·</span>
-              <span className={snapshot.environment.newsapiConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
-                NewsAPI: {snapshot.environment.newsapiConfigured ? 'Ativo' : 'Off'} ({snapshot.providerUsage24h?.newsapi ?? 0}/24h)
-              </span>
-              <span className="text-zinc-700">·</span>
-              <span className={snapshot.environment.worldNewsConfigured ? 'text-emerald-300' : 'text-zinc-500'}>
-                WorldNews: {snapshot.environment.worldNewsConfigured ? 'Ativo' : 'Off'} ({snapshot.providerUsage24h?.worldnews ?? 0}/24h)
-              </span>
+          {/* SEÇÃO 4 — DIAGNÓSTICO & ALERTAS ACIONÁVEIS */}
+          <div className="p-5 rounded-2xl bg-[#0e1320] border border-[#182136] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Activity className="w-4 h-4 text-emerald-400" />
+                <span>4. Diagnóstico Operacional & Integridade</span>
+              </div>
+              {snapshot.diagnostics && (
+                <span className="text-[11px] font-mono text-zinc-400">
+                  Entidades ativas: {snapshot.diagnostics.entityCatalog.activeEntities}/
+                  {snapshot.diagnostics.entityCatalog.totalEntities} · Aliases:{' '}
+                  {snapshot.diagnostics.entityCatalog.aliasesLoaded} · Sem tópico:{' '}
+                  {snapshot.diagnostics.integrity.eventsWithoutTopics}
+                </span>
+              )}
             </div>
-            <span className="text-[11px] font-mono text-zinc-500">
-              Falha 24h: {snapshot.runsSummary24h.failureRate24h}%
-            </span>
+
+            {!snapshot.diagnostics || snapshot.diagnostics.alerts.length === 0 ? (
+              <div className="p-3.5 rounded-xl bg-zinc-950/60 border border-zinc-800/80 text-xs text-emerald-300 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>Sem alertas críticos ou anomalias operacionais pendentes no momento.</span>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {snapshot.diagnostics.alerts.map((al) => (
+                  <div
+                    key={al.code}
+                    className={`p-3 rounded-xl border text-xs space-y-0.5 ${
+                      al.severity === 'CRITICAL'
+                        ? 'bg-red-950/30 border-red-800/60 text-red-200'
+                        : al.severity === 'WARN'
+                          ? 'bg-amber-950/30 border-amber-800/50 text-amber-200'
+                          : 'bg-sky-950/30 border-sky-800/50 text-sky-200'
+                    }`}
+                  >
+                    <div className="font-semibold">
+                      [{al.severity}] {al.message}
+                    </div>
+                    <div className="text-[11px] opacity-80">Ação sugerida: {al.recommendation}</div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Fila Segura de Revisão Editorial (Casos Ambíguos) */}
@@ -371,7 +589,8 @@ export const AdminIntelligencePanel: React.FC = () => {
                           Matéria nova: {rev.articleTitle}
                         </div>
                         <div className="text-xs text-zinc-400 break-words">
-                          Evento candidato: <span className="text-zinc-200">{rev.candidateEventTitle || rev.candidateEventId}</span>
+                          Evento candidato:{' '}
+                          <span className="text-zinc-200">{rev.candidateEventTitle || rev.candidateEventId}</span>
                         </div>
                         <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-zinc-400">
                           <span>Domínio: {rev.articleDomain || 'n/d'}</span>
