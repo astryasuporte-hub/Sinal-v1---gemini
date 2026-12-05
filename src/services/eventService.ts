@@ -10,9 +10,63 @@ import { performanceMonitor } from './performanceMonitor';
 
 const EVENT_COLUMNS = 'id, title, summary, what_happened, why_it_matters, category, published_at, updated_at, image_url, relevance_score';
 const EVENT_SOURCE_COLUMNS = 'event_id, source_id, source_name, domain, logo_url, headline, url, published_at';
-const TOPIC_COLUMNS = 'id, name, slug, description, category, brand_color';
+const TOPIC_COLUMNS = 'id, name, slug, description, icon, image_url, is_active, is_featured';
+const TOPIC_COLUMNS_LEGACY = 'id, name, slug, description';
 const SOURCE_COLUMNS = 'id, name, slug, domain, logo_url, country_code, language_code, authority_score, is_active';
 const ENTITY_COLUMNS = 'id, type, name, slug, description, image_url, website_url, country_code, is_verified, is_active';
+
+const TOPIC_PALETTE = ['#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#06b6d4', '#6366f1', '#14b8a6'];
+function deriveTopicBrandColor(slugOrName: string): string {
+  const key = String(slugOrName || 'tema').trim().toLowerCase();
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return TOPIC_PALETTE[hash % TOPIC_PALETTE.length];
+}
+
+function mapTopicRow(t: any): Topic {
+  const slug = String(t.slug || t.name || t.id || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return {
+    id: String(t.id),
+    name: t.name,
+    slug: t.slug || slug,
+    description: t.description || '',
+    category: 'Tema',
+    icon: t.icon ?? null,
+    imageUrl: t.image_url ?? null,
+    isActive: typeof t.is_active === 'boolean' ? t.is_active : true,
+    isFeatured: typeof t.is_featured === 'boolean' ? t.is_featured : false,
+    isFollowed: false,
+    brandColor: deriveTopicBrandColor(t.slug || t.name || ''),
+    recentEventsCount: typeof t.recentEventsCount === 'number' ? t.recentEventsCount : undefined
+  };
+}
+
+function isTopicSchemaColumnError(error: any): boolean {
+  const msg = String(error?.message || error?.details || '');
+  return error?.code === '42703' || /column .* does not exist|schema cache/i.test(msg);
+}
+
+async function querySupabaseActiveTopics() {
+  const primary = await supabase
+    .from('topics')
+    .select(TOPIC_COLUMNS)
+    .or('is_active.is.null,is_active.eq.true')
+    .order('name');
+  if (!primary.error || !isTopicSchemaColumnError(primary.error)) {
+    return primary;
+  }
+  return supabase
+    .from('topics')
+    .select(TOPIC_COLUMNS_LEGACY)
+    .order('name');
+}
 
 function mapEntityRow(e: any): Entity {
   const normType = String(e.type || 'company').trim().toLowerCase();
@@ -216,6 +270,7 @@ export const eventService = {
     }
     if (options?.mode) params.set('mode', options.mode);
     if (options?.sort) params.set('sort', options.sort);
+    if (options?.topic) params.set('topic', options.topic);
     const topicFilter = options?.topic || (options?.category && options.category !== 'Todos' ? options.category : '');
     if (topicFilter) params.set('category', topicFilter);
     if (options?.q && options.q.trim()) params.set('q', options.q.trim());
@@ -224,12 +279,13 @@ export const eventService = {
     if (options?.updatedOnly) params.set('updatedOnly', 'true');
     if (options?.includeExploreFacets) params.set('includeExploreFacets', 'true');
 
-    const cacheKey = `events:page:${params.toString()}`;
+    const headers = await getBearerAuthHeaders();
+    const authFingerprint = headers.Authorization ? headers.Authorization.slice(-12) : 'anon';
+    const cacheKey = `events:page:${authFingerprint}:${params.toString()}`;
 
     const runRequest = async (): Promise<EventsPageResult> => {
       try {
         const start = performance.now();
-        const headers = await getBearerAuthHeaders();
         const proxyUrl = `/api/proxy/events?${params.toString()}`;
         const proxyRes = await fetchWithTimeoutAndRetry(proxyUrl, {
           timeoutMs: 9000,
@@ -461,28 +517,23 @@ export const eventService = {
    */
   async getTopics(): Promise<Topic[]> {
     const proxyCatalog = await fetchCatalogFromProxy();
-    if (!proxyCatalog.unavailable && Array.isArray(proxyCatalog.topics) && proxyCatalog.topics.length > 0) {
+    if (
+      !proxyCatalog.unavailable &&
+      !(proxyCatalog.degraded || []).includes('topics') &&
+      Array.isArray(proxyCatalog.topics)
+    ) {
       return proxyCatalog.topics;
     }
 
-    if (!isSupabaseConfigured) return [];
+    if (!isSupabaseConfigured) {
+      return Array.isArray(proxyCatalog.topics) ? proxyCatalog.topics : [];
+    }
+
     return swrFetch('catalog:topics', 60_000, async () => {
       try {
-        const { data, error } = await supabase
-          .from('topics')
-          .select(TOPIC_COLUMNS)
-          .order('name');
-
+        const { data, error } = await querySupabaseActiveTopics();
         if (error || !data) return [];
-        return data.map((t: any) => ({
-          id: t.id,
-          name: t.name,
-          slug: t.slug,
-          description: t.description || '',
-          category: t.category,
-          isFollowed: false,
-          brandColor: t.brand_color || '#3b82f6'
-        }));
+        return data.map(mapTopicRow);
       } catch {
         return [];
       }
@@ -533,33 +584,21 @@ export const eventService = {
             .select(SOURCE_COLUMNS)
             .or('is_active.is.null,is_active.eq.true')
             .order('name'),
-          supabase
-            .from('topics')
-            .select(TOPIC_COLUMNS)
-            .order('name')
+          querySupabaseActiveTopics()
         ]);
 
         const entitiesOk = !entitiesRes.error && Array.isArray(entitiesRes.data);
         const sourcesOk = !sourcesRes.error && Array.isArray(sourcesRes.data);
         const topicsOk = !topicsRes.error && Array.isArray(topicsRes.data);
 
-        if (entitiesOk || sourcesOk) {
+        if (entitiesOk || sourcesOk || topicsOk) {
           const entities = entitiesOk ? entitiesRes.data!.map(mapEntityRow) : [];
           const sources = sourcesOk ? sourcesRes.data!.map(mapSourceRow) : [];
-          const topics: Topic[] = topicsOk
-            ? topicsRes.data!.map((t: any) => ({
-                id: String(t.id),
-                name: t.name,
-                slug: t.slug,
-                description: t.description || '',
-                category: t.category || 'Tema',
-                isFollowed: false,
-                brandColor: t.brand_color || '#3b82f6'
-              }))
-            : [];
+          const topics: Topic[] = topicsOk ? topicsRes.data!.map(mapTopicRow) : [];
           const degraded: string[] = [];
           if (!entitiesOk) degraded.push('entities');
           if (!sourcesOk) degraded.push('sources');
+          if (!topicsOk) degraded.push('topics');
           const partial = degraded.length > 0;
           return {
             entities,
@@ -582,6 +621,7 @@ export const eventService = {
           error:
             entitiesRes.error?.message ||
             sourcesRes.error?.message ||
+            topicsRes.error?.message ||
             proxyCatalog.error ||
             'Catálogo temporariamente indisponível.'
         };

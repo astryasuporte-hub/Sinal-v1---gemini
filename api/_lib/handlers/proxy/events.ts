@@ -156,8 +156,80 @@ const ENTITY_SELECT_COLUMNS =
 const NEWS_SOURCE_SELECT_COLUMNS =
   'id, name, slug, domain, logo_url, country_code, language_code, authority_score, is_active, created_at, updated_at';
 
+const TOPIC_SELECT_COLUMNS =
+  'id, name, slug, description, icon, image_url, is_active, is_featured';
+
+const TOPIC_SELECT_COLUMNS_LEGACY = 'id, name, slug, description';
+
 const EVENT_ENTITY_SELECT_COLUMNS =
   'ent.id, ent.type, ent.name, ent.slug, ent.description, ent.image_url, ent.website_url, ent.country_code, ent.is_verified, ent.is_active';
+
+const TOPIC_PALETTE = ['#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#06b6d4', '#6366f1', '#14b8a6'];
+
+function deriveTopicColor(slugOrName: string): string {
+  const input = String(slugOrName || 'tema').trim().toLowerCase();
+  let hash = 0;
+  for (let i = 0; i < input.length; i++) {
+    hash = (hash * 31 + input.charCodeAt(i)) >>> 0;
+  }
+  return TOPIC_PALETTE[hash % TOPIC_PALETTE.length];
+}
+
+function isPgMissingColumnErr(err: any): boolean {
+  const msg = String(err?.message || err?.details || '');
+  return err?.code === '42703' || /column .* does not exist|schema cache/i.test(msg);
+}
+
+async function queryCatalogTopicsPg(sql: typeof executeSql, onQuery?: () => void) {
+  try {
+    onQuery?.();
+    return await sql(
+      `SELECT ${TOPIC_SELECT_COLUMNS}
+       FROM public.topics
+       WHERE COALESCE(is_active, TRUE) = TRUE
+       ORDER BY name ASC`
+    );
+  } catch (err: any) {
+    if (!isPgMissingColumnErr(err)) throw err;
+  }
+  try {
+    onQuery?.();
+    return await sql(
+      `SELECT ${TOPIC_SELECT_COLUMNS_LEGACY}
+       FROM public.topics
+       ORDER BY name ASC`
+    );
+  } catch (err: any) {
+    if (!isPgMissingColumnErr(err)) throw err;
+  }
+  try {
+    onQuery?.();
+    return await sql(`SELECT id, name, slug FROM public.topics ORDER BY name ASC`);
+  } catch (err: any) {
+    if (!isPgMissingColumnErr(err)) throw err;
+  }
+  onQuery?.();
+  return await sql(`SELECT id, name FROM public.topics ORDER BY name ASC`);
+}
+
+async function queryCatalogTopicsSb(client: ReturnType<typeof getServerSupabase>) {
+  const primary = await client
+    .from('topics')
+    .select(TOPIC_SELECT_COLUMNS)
+    .or('is_active.is.null,is_active.eq.true')
+    .order('name');
+  if (!primary?.error || !isPgMissingColumnErr(primary.error)) {
+    return primary;
+  }
+  const legacy = await client
+    .from('topics')
+    .select(TOPIC_SELECT_COLUMNS_LEGACY)
+    .order('name');
+  if (!legacy?.error || !isPgMissingColumnErr(legacy.error)) {
+    return legacy;
+  }
+  return client.from('topics').select('id, name, slug').order('name');
+}
 
 function mapEntityRecord(row: any, recentEventsCount?: number) {
   const normTypeRaw = String(row?.type || 'company').trim().toLowerCase();
@@ -211,13 +283,18 @@ function mapSourceRecord(row: any, recentEventsCount?: number) {
 }
 
 function mapTopicRecord(row: any, recentEventsCount?: number) {
+  const slug = row.slug || normalizeSlugToken(row.name || '');
   return {
     id: String(row.id),
     name: row.name,
-    slug: row.slug || normalizeSlugToken(row.name),
-    category: row.category || 'Tema',
+    slug,
+    category: 'Tema',
     description: row.description || '',
-    brandColor: row.brand_color || '#3b82f6',
+    icon: row.icon ?? null,
+    imageUrl: row.image_url ?? null,
+    isActive: typeof row.is_active === 'boolean' ? row.is_active : true,
+    isFeatured: typeof row.is_featured === 'boolean' ? row.is_featured : false,
+    brandColor: deriveTopicColor(slug || row.name),
     isFollowed: false,
     ...(typeof recentEventsCount === 'number' ? { recentEventsCount } : {}),
   };
@@ -706,6 +783,7 @@ export default async function handler(req: any, res: any) {
       let topics: any[] = [];
       let entitiesOk = false;
       let sourcesOk = false;
+      let topicsOk = false;
       const entityEventCounts = new Map<string, number>();
       const sourceEventCounts = new Map<string, number>();
       const topicEventCounts = new Map<string, number>();
@@ -726,11 +804,9 @@ export default async function handler(req: any, res: any) {
                  WHERE COALESCE(is_active, TRUE) = TRUE
                  ORDER BY name ASC`
               ),
-              sqlExec(
-                `SELECT id, name, slug, category, description
-                 FROM public.topics
-                 ORDER BY name ASC`
-              ),
+              queryCatalogTopicsPg(sqlExec, () => {
+                sqlCount++;
+              }),
               sqlExec(
                 `SELECT ee.entity_id::text AS id, COUNT(DISTINCT ee.event_id)::int AS cnt
                  FROM public.event_entities ee
@@ -755,7 +831,7 @@ export default async function handler(req: any, res: any) {
               ),
             ])
           );
-        sqlCount += 6;
+        sqlCount += 5;
 
         if (entCntSettled.status === 'fulfilled') {
           for (const r of entCntSettled.value.rows || []) {
@@ -786,13 +862,14 @@ export default async function handler(req: any, res: any) {
           );
         }
         if (topSettled.status === 'fulfilled') {
+          topicsOk = true;
           topics = (topSettled.value.rows || []).map((r: any) =>
             mapTopicRecord(r, topicEventCounts.get(String(r.id)) ?? 0)
           );
         }
       }
 
-      if (!entitiesOk || !sourcesOk) {
+      if (!entitiesOk || !sourcesOk || !topicsOk) {
         try {
           const client = getSb();
           const [entRes, srcRes, topRes] = await withSpan(traceCtx, 'sb_catalog', () =>
@@ -811,9 +888,7 @@ export default async function handler(req: any, res: any) {
                     .or('is_active.is.null,is_active.eq.true')
                     .order('name')
                 : Promise.resolve(null),
-              topics.length === 0
-                ? client.from('topics').select('id, name, slug').order('name')
-                : Promise.resolve(null),
+              !topicsOk ? queryCatalogTopicsSb(client) : Promise.resolve(null),
             ])
           );
 
@@ -826,6 +901,7 @@ export default async function handler(req: any, res: any) {
             sources = srcRes.data.map((r: any) => mapSourceRecord(r, 0));
           }
           if (topRes && !topRes.error && Array.isArray(topRes.data)) {
+            topicsOk = true;
             topics = topRes.data.map((r: any) => mapTopicRecord(r, 0));
           }
         } catch {}
@@ -833,7 +909,7 @@ export default async function handler(req: any, res: any) {
 
       attachTelemetryHeaders(res, traceCtx);
 
-      if (!entitiesOk && !sourcesOk) {
+      if (!entitiesOk && !sourcesOk && !topicsOk) {
         await recordFeedObservabilityEvent(
           {
             feedMode: 'catalog',
@@ -867,8 +943,12 @@ export default async function handler(req: any, res: any) {
         );
       }
 
-      if (!entitiesOk || !sourcesOk) {
-        const degraded = [!entitiesOk ? 'entities' : null, !sourcesOk ? 'sources' : null].filter(Boolean);
+      if (!entitiesOk || !sourcesOk || !topicsOk) {
+        const degraded = [
+          !entitiesOk ? 'entities' : null,
+          !sourcesOk ? 'sources' : null,
+          !topicsOk ? 'topics' : null,
+        ].filter(Boolean);
         await recordFeedObservabilityEvent(
           {
             feedMode: 'catalog',
@@ -876,8 +956,8 @@ export default async function handler(req: any, res: any) {
             durationMs: Date.now() - startedAt,
             sqlQueriesCount: sqlCount,
             httpStatus: 200,
-            resultCount: entities.length + sources.length,
-            isEmpty: false,
+            resultCount: entities.length + sources.length + topics.length,
+            isEmpty: entities.length + sources.length + topics.length === 0,
             usedCursor: false,
             cacheHit: false,
             fallbackUsed: true,
@@ -919,7 +999,7 @@ export default async function handler(req: any, res: any) {
             durationMs: Date.now() - startedAt,
             sqlQueriesCount: sqlCount,
             httpStatus: 304,
-            resultCount: entities.length + sources.length,
+            resultCount: entities.length + sources.length + topics.length,
             isEmpty: false,
             usedCursor: false,
             cacheHit: true,
@@ -1135,11 +1215,11 @@ export default async function handler(req: any, res: any) {
 
       // Janela ampla de candidatos antes do ranqueamento para nunca perder itens relevantes na página 1/2
       const fetchWindowLimit =
-        sortMode === 'recent' && !decodedCursor?.version
-          ? limit + 1
-          : sortMode === 'recent' && decodedCursor?.version === 1
-            ? limit + 1
-            : Math.min(300, Math.max(limit * 8, 220));
+        sortMode === 'recent' && (!decodedCursor?.version || decodedCursor?.version === 1)
+          ? authenticatedUserId
+            ? Math.min(100, limit + 25)
+            : limit + 1
+          : Math.min(300, Math.max(limit * 8, 220));
 
       if (pgConfigured()) {
         try {
@@ -1174,7 +1254,8 @@ export default async function handler(req: any, res: any) {
                   JOIN public.topics t_f ON t_f.id = et_f.topic_id
                   WHERE et_f.event_id = e.id
                     AND (
-                      LOWER(t_f.name) LIKE ('%' || $3::text || '%')
+                      LOWER(t_f.id::text) = $3::text
+                      OR LOWER(t_f.name) LIKE ('%' || $3::text || '%')
                       ${mode === 'minimal'
                         ? `OR ($4::text IS NOT NULL AND LOWER(t_f.name) = $4::text)`
                         : `OR LOWER(t_f.slug) = $4::text OR LOWER(t_f.slug) LIKE ('%' || $4::text || '%')`}
@@ -1187,6 +1268,31 @@ export default async function handler(req: any, res: any) {
                 AND ($7::text IS NULL OR (
                   LOWER(e.title) LIKE ('%' || $7::text || '%')
                   OR LOWER(COALESCE(e.summary, '')) LIKE ('%' || $7::text || '%')
+                  OR EXISTS (
+                    SELECT 1
+                    FROM public.event_entities ee_q
+                    JOIN public.entities ent_q ON ent_q.id = ee_q.entity_id
+                    WHERE ee_q.event_id = e.id
+                      AND LOWER(ent_q.name) LIKE ('%' || $7::text || '%')
+                  )
+                  OR EXISTS (
+                    SELECT 1
+                    FROM public.event_topics et_q
+                    JOIN public.topics t_q ON t_q.id = et_q.topic_id
+                    WHERE et_q.event_id = e.id
+                      AND (
+                        LOWER(t_q.name) LIKE ('%' || $7::text || '%')
+                        ${mode === 'minimal' ? '' : `OR LOWER(COALESCE(t_q.slug, '')) LIKE ('%' || $7::text || '%')`}
+                      )
+                  )
+                  OR EXISTS (
+                    SELECT 1
+                    FROM public.event_articles ea_q
+                    JOIN public.articles a_q ON a_q.id = ea_q.article_id
+                    JOIN public.news_sources ns_q ON ns_q.id = a_q.source_id
+                    WHERE ea_q.event_id = e.id
+                      AND LOWER(ns_q.name) LIKE ('%' || $7::text || '%')
+                  )
                 ))
                 AND ($8::text IS NULL OR EXISTS (
                   SELECT 1 FROM public.event_entities ee_f
@@ -1680,19 +1786,35 @@ export default async function handler(req: any, res: any) {
       // 2. Fallback via Supabase Client server-side (preserva filtros, auth e privacidade)
       try {
         const client = getSb();
-        const candidateWindow = sortMode === 'recent' ? limit + 1 : Math.min(180, Math.max(limit * 5, 100));
-        let sbQuery = client
-          .from('events')
-          .select('id, title, slug, summary, why_it_matters, status, published_at, updated_at, relevance_score, article_count')
-          .order('published_at', { ascending: false });
+        const candidateWindow =
+          sortMode === 'recent'
+            ? authenticatedUserId
+              ? Math.min(100, limit + 25)
+              : limit + 1
+            : Math.min(180, Math.max(limit * 5, 100));
+        const runSbEventsSelect = async (cols: string) => {
+          let sbQuery = client
+            .from('events')
+            .select(cols)
+            .order('published_at', { ascending: false });
 
-        if (decodedCursor?.version === 1 && decodedCursor.publishedAt) {
-          sbQuery = sbQuery.lt('published_at', decodedCursor.publishedAt).limit(candidateWindow);
-        } else {
-          sbQuery = sbQuery.range(0, candidateWindow - 1);
+          if (decodedCursor?.version === 1 && decodedCursor.publishedAt) {
+            sbQuery = sbQuery.lt('published_at', decodedCursor.publishedAt).limit(candidateWindow);
+          } else {
+            sbQuery = sbQuery.range(0, candidateWindow - 1);
+          }
+
+          return withSpan(traceCtx, 'sb_events', async () => sbQuery);
+        };
+
+        let { data, error } = await runSbEventsSelect(
+          'id, title, slug, summary, why_it_matters, status, published_at, updated_at, relevance_score, article_count, what_changed, last_fact_change_at'
+        );
+        if (error && isPgMissingColumnErr(error)) {
+          ({ data, error } = await runSbEventsSelect(
+            'id, title, slug, summary, why_it_matters, status, published_at, updated_at, relevance_score, article_count'
+          ));
         }
-
-        const { data, error } = await withSpan(traceCtx, 'sb_events', async () => sbQuery);
 
         if (!error && Array.isArray(data)) {
           const pageData = data;
@@ -1714,8 +1836,12 @@ export default async function handler(req: any, res: any) {
               const etLinks = Array.isArray(etLinksRes?.data) ? etLinksRes.data : [];
               const topicIds = Array.from(new Set(etLinks.map((l: any) => String(l.topic_id)).filter(Boolean)));
               if (topicIds.length > 0) {
-                const { data: topRows } = await client.from('topics').select('id, name, slug').in('id', topicIds);
-                const topById = new Map((topRows || []).map((t: any) => [String(t.id), t]));
+                let topRes: any = await client.from('topics').select(TOPIC_SELECT_COLUMNS).in('id', topicIds);
+                if (topRes.error && isPgMissingColumnErr(topRes.error)) {
+                  topRes = await client.from('topics').select('id, name, slug').in('id', topicIds);
+                }
+                const topRows = topRes.data;
+                const topById = new Map<string, any>((topRows || []).map((t: any) => [String(t.id), t]));
                 for (const link of etLinks) {
                   const t = topById.get(String(link.topic_id));
                   if (t?.name) {
@@ -1801,6 +1927,8 @@ export default async function handler(req: any, res: any) {
               summary: row.summary,
               whatHappened: row.summary || row.title,
               whyItMatters: row.why_it_matters || 'Fato em acompanhamento editorial.',
+              whatChanged: row.what_changed || null,
+              lastFactChangeAt: row.last_fact_change_at || null,
               editorialState: row.status || 'DEVELOPING',
               category: sbTopicByEvent.get(evId) || 'Brasil',
               topics: topicsArr,
@@ -1821,14 +1949,27 @@ export default async function handler(req: any, res: any) {
             mappedSb = mappedSb.filter(
               (e: any) =>
                 e.category.toLowerCase().includes(categoryFilter) ||
-                (e.topicSlugs || []).some((s: string) => s.includes(categorySlugGuess || categoryFilter))
+                (e.topicIds || []).some((id: string) => String(id).toLowerCase() === categoryFilter) ||
+                (e.topicSlugs || []).some((s: string) => s.toLowerCase().includes(categorySlugGuess || categoryFilter)) ||
+                (e.topics || []).some((t: any) => String(t.name || '').toLowerCase().includes(categoryFilter))
             );
           }
           if (searchQuery) {
             mappedSb = mappedSb.filter(
               (e: any) =>
                 String(e.title || '').toLowerCase().includes(searchQuery) ||
-                String(e.summary || '').toLowerCase().includes(searchQuery)
+                String(e.summary || '').toLowerCase().includes(searchQuery) ||
+                (e.entities || []).some((ent: any) => String(ent.name || '').toLowerCase().includes(searchQuery)) ||
+                (e.topics || []).some(
+                  (t: any) =>
+                    String(t.name || '').toLowerCase().includes(searchQuery) ||
+                    String(t.slug || '').toLowerCase().includes(searchQuery)
+                ) ||
+                (e.sources || []).some(
+                  (src: any) =>
+                    String(src.sourceName || '').toLowerCase().includes(searchQuery) ||
+                    String(src.domain || '').toLowerCase().includes(searchQuery)
+                )
             );
           }
           if (entityIdFilter) {
@@ -1841,11 +1982,18 @@ export default async function handler(req: any, res: any) {
               (e.sources || []).some((src: any) => String(src.id) === sourceIdFilter)
             );
           }
+          if (updatedOnly) {
+            mappedSb = mappedSb.filter((e: any) => Boolean(e.whatChanged && String(e.whatChanged).trim()));
+          }
 
           let userProfile: UserPersonalizationProfile | null = null;
           if (authenticatedUserId) {
             userProfile = await loadCanonicalUserPersonalizationViaSupabase(authenticatedUserId, client);
             if ((userProfile.prefsLoadErrors || 0) > 0) prefsFailed = true;
+          }
+
+          if (userProfile) {
+            mappedSb = mappedSb.filter((e: any) => !userProfile!.hiddenEventIds.has(String(e.id)));
           }
 
           if (feedMode === 'following' && userProfile) {

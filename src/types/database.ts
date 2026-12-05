@@ -206,25 +206,34 @@ export interface Database {
           name: string;
           slug: string;
           description: string | null;
-          category: string;
-          brand_color: string | null;
+          icon: string | null;
+          image_url: string | null;
+          is_active: boolean | null;
+          is_featured: boolean | null;
           created_at: string;
+          updated_at: string | null;
         };
         Insert: {
           id: string;
           name: string;
           slug: string;
           description?: string | null;
-          category?: string;
-          brand_color?: string | null;
+          icon?: string | null;
+          image_url?: string | null;
+          is_active?: boolean | null;
+          is_featured?: boolean | null;
           created_at?: string;
+          updated_at?: string | null;
         };
         Update: {
           name?: string;
           slug?: string;
           description?: string | null;
-          category?: string;
-          brand_color?: string | null;
+          icon?: string | null;
+          image_url?: string | null;
+          is_active?: boolean | null;
+          is_featured?: boolean | null;
+          updated_at?: string | null;
         };
       };
       entities: {

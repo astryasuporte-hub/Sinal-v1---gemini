@@ -30,6 +30,10 @@ export interface Topic {
   slug: string;
   description: string;
   category: string;
+  icon?: string | null;
+  imageUrl?: string | null;
+  isActive?: boolean;
+  isFeatured?: boolean;
   isFollowed: boolean;
   interestCount?: string;
   brandColor?: string;
@@ -146,6 +150,8 @@ export interface Event {
   imageUrl?: string;
   entities: Entity[];
   topics: Topic[];
+  topicIds?: string[];
+  topicSlugs?: string[];
   sources: SourceReference[];
   timeline: TimelineItem[];
   relevanceScore: number;

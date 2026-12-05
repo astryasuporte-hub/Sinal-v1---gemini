@@ -265,6 +265,11 @@ export default function App() {
   const [isRetryingProfile, setIsRetryingProfile] = useState<boolean>(false);
   const pendingTargetNavRef = React.useRef<'home' | 'explore' | 'following' | 'notifications' | 'briefings' | 'profile' | 'saved' | 'history' | 'admin' | 'control' | undefined>(undefined);
   const recoverySessionActiveRef = React.useRef(false);
+  const followedIdsRef = React.useRef<{
+    entities: Set<string>;
+    topics: Set<string>;
+    sources: Set<string>;
+  } | null>(null);
   const { language, isRTL } = useI18n();
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<'for-you' | 'following' | 'trending'>('for-you');
@@ -367,14 +372,20 @@ export default function App() {
       const remoteEntities = catalogRes.entities || [];
       const remoteSources = catalogRes.sources || [];
       const remoteTopics = catalogRes.topics || [];
+      const degradedSet = new Set(catalogRes.degraded || []);
+      const canApplyEntities = !catalogRes.unavailable && !degradedSet.has('entities');
+      const canApplySources = !catalogRes.unavailable && !degradedSet.has('sources');
+      const canApplyTopics = !catalogRes.unavailable && !degradedSet.has('topics');
 
-      if (remoteEntities.length > 0) {
+      if (canApplyEntities) {
         setEntities((prev) => {
           const prevFollowById = new Map(prev.map((e) => [e.id, e.isFollowed]));
           const prevFollowByName = new Map(prev.map((e) => [e.name.trim().toLowerCase(), e.isFollowed]));
+          const persistedEntities = followedIdsRef.current?.entities;
           return remoteEntities.map((ent) => ({
             ...ent,
             isFollowed:
+              persistedEntities?.has(ent.id) ??
               prevFollowById.get(ent.id) ??
               prevFollowByName.get(ent.name.trim().toLowerCase()) ??
               ent.isFollowed
@@ -382,13 +393,15 @@ export default function App() {
         });
       }
 
-      if (remoteSources.length > 0) {
+      if (canApplySources) {
         setSources((prev) => {
           const prevFollowById = new Map(prev.map((s) => [s.id, s.isFollowed]));
           const prevFollowByDomain = new Map(prev.map((s) => [s.domain.trim().toLowerCase(), s.isFollowed]));
+          const persistedSources = followedIdsRef.current?.sources;
           return remoteSources.map((src) => ({
             ...src,
             isFollowed:
+              persistedSources?.has(src.id) ??
               prevFollowById.get(src.id) ??
               prevFollowByDomain.get(src.domain.trim().toLowerCase()) ??
               src.isFollowed
@@ -396,13 +409,15 @@ export default function App() {
         });
       }
 
-      if (remoteTopics.length > 0) {
+      if (canApplyTopics) {
         setTopics((prev) => {
           const prevFollowById = new Map(prev.map((t) => [t.id, t.isFollowed]));
           const prevFollowBySlug = new Map(prev.map((t) => [t.slug.trim().toLowerCase(), t.isFollowed]));
+          const persistedTopics = followedIdsRef.current?.topics;
           return remoteTopics.map((topic) => ({
             ...topic,
             isFollowed:
+              persistedTopics?.has(topic.id) ??
               prevFollowById.get(topic.id) ??
               prevFollowBySlug.get(topic.slug.trim().toLowerCase()) ??
               topic.isFollowed
@@ -528,6 +543,14 @@ export default function App() {
     }
     return [];
   });
+  const savedEventIdsRef = useRef(savedEventIds);
+  const historyItemsRef = useRef(historyItems);
+  useEffect(() => {
+    savedEventIdsRef.current = savedEventIds;
+  }, [savedEventIds]);
+  useEffect(() => {
+    historyItemsRef.current = historyItems;
+  }, [historyItems]);
 
   // Sincronização persistente do histórico no localStorage com limite de 50 itens
   useEffect(() => {
@@ -686,10 +709,11 @@ export default function App() {
           }
 
           if (!result.error) {
-            const viewedIds = new Set(historyItems.map((h) => h.event.id));
+            const viewedIds = new Set(historyItemsRef.current.map((h) => h.event.id));
+            const savedRef = savedEventIdsRef.current;
             const hydrated = result.events.map((ev) => ({
               ...ev,
-              isSaved: savedEventIds.has(ev.id) ? true : Boolean(ev.isSaved),
+              isSaved: savedRef.has(ev.id) ? true : Boolean(ev.isSaved),
               isViewed: ev.updatedSinceViewed
                 ? false
                 : viewedIds.has(ev.id)
@@ -724,10 +748,11 @@ export default function App() {
           limit: 20,
           cursor: cursorToUse
         });
-        const viewedIds = new Set(historyItems.map((h) => h.event.id));
+        const viewedIds = new Set(historyItemsRef.current.map((h) => h.event.id));
+        const savedRef = savedEventIdsRef.current;
         const hydratedMore = result.events.map((ev) => ({
           ...ev,
-          isSaved: savedEventIds.has(ev.id) ? true : Boolean(ev.isSaved),
+          isSaved: savedRef.has(ev.id) ? true : Boolean(ev.isSaved),
           isViewed: ev.updatedSinceViewed
             ? false
             : viewedIds.has(ev.id)
@@ -744,7 +769,7 @@ export default function App() {
         setIsLoadingMoreFeed(false);
       }
     },
-    [activeTab, homeCategoryFilter, debouncedSearchQuery, savedEventIds, historyItems]
+    [activeTab, homeCategoryFilter, debouncedSearchQuery]
   );
 
   useEffect(() => {
@@ -955,27 +980,24 @@ export default function App() {
           ? followedEntityIds
           : (onboardingState.data?.followedEntityIds || [])
       );
-      if (dbEntitySet.size > 0) {
-        setEntities((prev) => prev.map((e) => ({ ...e, isFollowed: dbEntitySet.has(e.id) })));
-      }
-
       const dbTopicSet = new Set(
         followedTopicIds.length > 0
           ? followedTopicIds
           : (onboardingState.data?.followedTopicIds || [])
       );
-      if (dbTopicSet.size > 0) {
-        setTopics((prev) => prev.map((t) => ({ ...t, isFollowed: dbTopicSet.has(t.id) })));
-      }
-
       const dbSourceSet = new Set(
         followedSourceIds.length > 0
           ? followedSourceIds
           : (onboardingState.data?.followedSourceIds || [])
       );
-      if (dbSourceSet.size > 0) {
-        setSources((prev) => prev.map((s) => ({ ...s, isFollowed: dbSourceSet.has(s.id) })));
-      }
+      followedIdsRef.current = {
+        entities: dbEntitySet,
+        topics: dbTopicSet,
+        sources: dbSourceSet,
+      };
+      setEntities((prev) => prev.map((e) => ({ ...e, isFollowed: dbEntitySet.has(e.id) })));
+      setTopics((prev) => prev.map((t) => ({ ...t, isFollowed: dbTopicSet.has(t.id) })));
+      setSources((prev) => prev.map((s) => ({ ...s, isFollowed: dbSourceSet.has(s.id) })));
 
       if (onboardingState.status === 'COMPLETED') {
         setOnboardingResumeState(null);
@@ -1042,6 +1064,13 @@ export default function App() {
     } else {
       setUnreadCount(0);
       setCurrentUserAvatar(null);
+      followedIdsRef.current = null;
+      setHiddenEventIds(new Set());
+      setSavedEventIds(new Set());
+      setEntities((prev) => prev.map((e) => (e.isFollowed ? { ...e, isFollowed: false } : e)));
+      setTopics((prev) => prev.map((t) => (t.isFollowed ? { ...t, isFollowed: false } : t)));
+      setSources((prev) => prev.map((s) => (s.isFollowed ? { ...s, isFollowed: false } : s)));
+      invalidateRequestCache('events:page:');
       try {
         localStorage.removeItem('fatosbr_session_active');
         localStorage.removeItem('sinal_user_profile');
@@ -1062,12 +1091,6 @@ export default function App() {
       setIsAuthChecking(false);
       return;
     }
-
-    eventService.getTopics().then((remoteTopics) => {
-      if (remoteTopics && remoteTopics.length > 0) {
-        setTopics(remoteTopics);
-      }
-    });
 
     const restoreSessionAsync = async () => {
       try {
@@ -1354,6 +1377,10 @@ export default function App() {
     const entity = entities.find((e) => e.id === id);
     const prevFollowed = Boolean(entity?.isFollowed);
     const applyState = (nextFollowed: boolean) => {
+      if (followedIdsRef.current) {
+        if (nextFollowed) followedIdsRef.current.entities.add(id);
+        else followedIdsRef.current.entities.delete(id);
+      }
       setEntities((prev) =>
         prev.map((e) => (e.id === id ? { ...e, isFollowed: nextFollowed } : e))
       );
@@ -1379,6 +1406,10 @@ export default function App() {
     const topic = topics.find((t) => t.id === id);
     const prevFollowed = Boolean(topic?.isFollowed);
     const applyState = (nextFollowed: boolean) => {
+      if (followedIdsRef.current) {
+        if (nextFollowed) followedIdsRef.current.topics.add(id);
+        else followedIdsRef.current.topics.delete(id);
+      }
       setTopics((prev) =>
         prev.map((t) => (t.id === id ? { ...t, isFollowed: nextFollowed } : t))
       );
@@ -1404,6 +1435,10 @@ export default function App() {
     const source = sources.find((s) => s.id === id);
     const prevFollowed = Boolean(source?.isFollowed);
     const applyState = (nextFollowed: boolean) => {
+      if (followedIdsRef.current) {
+        if (nextFollowed) followedIdsRef.current.sources.add(id);
+        else followedIdsRef.current.sources.delete(id);
+      }
       setSources((prev) =>
         prev.map((s) => (s.id === id ? { ...s, isFollowed: nextFollowed } : s))
       );
@@ -1536,9 +1571,21 @@ export default function App() {
         const matchesSearch =
           e.title.toLowerCase().includes(trimmedSearch) ||
           e.summary.toLowerCase().includes(trimmedSearch) ||
-          e.category.toLowerCase().includes(trimmedSearch);
+          e.category.toLowerCase().includes(trimmedSearch) ||
+          e.entities?.some((ent) => ent.name?.toLowerCase().includes(trimmedSearch)) ||
+          e.topics?.some(
+            (top) =>
+              top.name?.toLowerCase().includes(trimmedSearch) ||
+              top.slug?.toLowerCase().includes(trimmedSearch)
+          ) ||
+          e.sources?.some(
+            (src) =>
+              src.sourceName?.toLowerCase().includes(trimmedSearch) ||
+              src.domain?.toLowerCase().includes(trimmedSearch)
+          );
         if (!matchesSearch && !e.explainability) return false;
       } else if (activeTab === 'following') {
+        if (!currentUser?.id) return false;
         const serverFollowMatch = Boolean(
           e.explainability?.reasons?.some(
             (r) =>
@@ -1579,14 +1626,24 @@ export default function App() {
       }
 
       if (homeCategoryFilter !== 'all') {
-        if (!eventMatchesAnyUserTheme(e.category, e.title, e.summary, [homeCategoryFilter])) {
+        const filterNorm = homeCategoryFilter.trim().toLowerCase();
+        const matchesCanonicalTopic =
+          e.topics?.some(
+            (top) =>
+              top.id.toLowerCase() === filterNorm ||
+              top.slug?.toLowerCase() === filterNorm ||
+              top.name?.toLowerCase() === filterNorm
+          ) ||
+          e.topicIds?.some((tid) => String(tid).toLowerCase() === filterNorm) ||
+          e.topicSlugs?.some((ts) => String(ts).toLowerCase() === filterNorm);
+        if (!matchesCanonicalTopic && !eventMatchesAnyUserTheme(e.category, e.title, e.summary, [homeCategoryFilter])) {
           return false;
         }
       }
 
       return true;
     });
-  }, [events, hiddenEventIds, debouncedSearchQuery, activeTab, followedSets, userInterests, homeCategoryFilter]);
+  }, [events, hiddenEventIds, debouncedSearchQuery, activeTab, followedSets, userInterests, homeCategoryFilter, currentUser?.id]);
 
   // Manchetes e acontecimentos em destaque para o carrossel do topo do feed Home
   const topFeaturedEvents = useMemo(() => {
@@ -3429,7 +3486,15 @@ export default function App() {
 
               {/* Lista de Temas com Touch Target >= 48px para Samsung Galaxy A35 */}
               <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-1.5 no-scrollbar">
-                {AVAILABLE_THEMES.map((theme) => {
+                {(topics.length > 0
+                  ? [
+                      { id: 'all', label: 'Todas as Notícias' },
+                      ...topics
+                        .filter((topic) => topic.isActive !== false)
+                        .map((topic) => ({ id: topic.slug || topic.id, label: topic.name }))
+                    ]
+                  : AVAILABLE_THEMES
+                ).map((theme) => {
                   const isSelected = homeCategoryFilter === theme.id;
                   return (
                     <button

@@ -556,8 +556,10 @@ export const adminService = {
             name: t.name,
             slug: t.slug,
             description: t.description,
-            category: t.category,
-            brand_color: t.brandColor || '#3b82f6'
+            icon: t.icon ?? null,
+            image_url: t.imageUrl ?? null,
+            is_active: typeof t.isActive === 'boolean' ? t.isActive : true,
+            is_featured: typeof t.isFeatured === 'boolean' ? t.isFeatured : false,
           });
         }
       }

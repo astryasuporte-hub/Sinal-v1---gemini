@@ -84,16 +84,13 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
   const [exploreError, setExploreError] = useState<string | null>(null);
   const exploreAbortRef = useRef<AbortController | null>(null);
 
-  const pillCategories = [
-    { id: 'all', label: 'Todos' },
-    { id: 'economia', label: 'Economia & Macro' },
-    { id: 'politica', label: 'Regulação & Política' },
-    { id: 'negocios', label: 'Negócios & M&A' },
-    { id: 'tecnologia', label: 'Tech & IA' },
-    { id: 'energia', label: 'Energia' },
-    { id: 'mundo', label: 'Geopolítica' },
-    { id: 'ciencia', label: 'Ciência & Saúde' }
-  ];
+  const pillCategories = useMemo(() => {
+    const activeTopics = topics.filter((t) => t.isActive !== false);
+    return [
+      { id: 'all', label: 'Todos' },
+      ...activeTopics.map((t) => ({ id: t.slug || t.id, label: t.name })),
+    ];
+  }, [topics]);
 
   const loadExploreDiscovery = useCallback(
     async (cursorToUse?: string | null) => {
@@ -220,7 +217,10 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
       (o) => o.name.toLowerCase().includes(q) || (o.sector && o.sector.toLowerCase().includes(q))
     );
     const matchedTopics = topics.filter(
-      (t) => t.name.toLowerCase().includes(q) || t.category.toLowerCase().includes(q)
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.slug.toLowerCase().includes(q) ||
+        (t.description && t.description.toLowerCase().includes(q))
     );
     const matchedSources = sources.filter(
       (s) => s.name.toLowerCase().includes(q) || s.domain.toLowerCase().includes(q)
@@ -638,7 +638,15 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                         key={t.id}
                         className="p-3.5 rounded-xl border border-[#1e2026] bg-[#111215] flex items-center justify-between hover:border-zinc-700 transition"
                       >
-                        <div className="flex items-center space-x-3 overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const targetKey = t.slug || t.id;
+                            setSelectedPillCategory((prev) => (prev === targetKey ? 'all' : targetKey));
+                            setSearchQuery('');
+                          }}
+                          className="flex items-center space-x-3 overflow-hidden flex-1 text-left cursor-pointer"
+                        >
                           {renderEntityLogo(t.name, t.brandColor, 'Tema')}
                           <div className="overflow-hidden">
                             <div className="text-xs font-bold text-white truncate">{t.name}</div>
@@ -646,7 +654,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                               {formatRecentCountLabel(t.recentEventsCount)}
                             </div>
                           </div>
-                        </div>
+                        </button>
                         <button
                           type="button"
                           onClick={() => onToggleFollowTopic(t.id)}
@@ -675,7 +683,14 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                         key={s.id}
                         className="p-3.5 rounded-xl border border-[#1e2026] bg-[#111215] flex items-center justify-between hover:border-zinc-700 transition"
                       >
-                        <div className="flex items-center space-x-3 overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedSourceFilter((prev) => (prev === s.id ? null : s.id));
+                            setSearchQuery('');
+                          }}
+                          className="flex items-center space-x-3 overflow-hidden flex-1 text-left cursor-pointer"
+                        >
                           {renderEntityLogo(
                             s.name,
                             s.brandColor,
@@ -689,7 +704,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                             <div className="text-xs font-bold text-white truncate">{s.name}</div>
                             <div className="text-[11px] text-zinc-400 truncate">{s.domain}</div>
                           </div>
-                        </div>
+                        </button>
                         <button
                           type="button"
                           onClick={() => onToggleFollowSource(s.id)}
@@ -1302,6 +1317,12 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                   </div>
                 ))}
 
+              {selectedSubTab === 'topics' && topics.length === 0 && (
+                <div className="col-span-full rounded-2xl border border-[#1e2026] bg-[#111215] p-6 text-center text-xs text-zinc-400">
+                  Nenhum tema disponível no catálogo no momento.
+                </div>
+              )}
+
               {selectedSubTab === 'topics' &&
                 topics.slice(0, catalogRenderLimit).map((topic) => (
                   <div
@@ -1312,7 +1333,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                       type="button"
                       onClick={() =>
                         setSelectedPillCategory((prev) =>
-                          prev === topic.slug ? 'all' : topic.slug
+                          prev === (topic.slug || topic.id) ? 'all' : (topic.slug || topic.id)
                         )
                       }
                       className="flex items-center space-x-3 overflow-hidden flex-1 text-left cursor-pointer"
@@ -1320,7 +1341,9 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                       {renderEntityLogo(topic.name, topic.brandColor, 'Tema')}
                       <div className="overflow-hidden">
                         <div className="text-xs font-bold text-white truncate">{topic.name}</div>
-                        <div className="text-[11px] text-zinc-400 truncate">{topic.category}</div>
+                        <div className="text-[11px] text-zinc-400 truncate">
+                          {topic.description || 'Tema editorial'}
+                        </div>
                         <div className="text-[10px] text-zinc-500 font-mono mt-0.5">
                           {formatRecentCountLabel(topic.recentEventsCount)}
                         </div>
