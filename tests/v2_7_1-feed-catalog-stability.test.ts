@@ -22,6 +22,8 @@ import {
   resetFeedObservabilityBuffer,
 } from '../api/_lib/intelligence/feedObservability.js';
 import { setTestRateLimiterStore } from '../api/_lib/rateLimiter.js';
+import { briefingEngine, setBriefingEngineTestDeps } from '../api/_lib/briefingEngine.js';
+import { userService, setTestUserServiceClient } from '../src/services/userService.js';
 
 process.env.FATOSBR_TEST_MODE = 'true';
 process.env.NODE_ENV = 'test';
@@ -802,6 +804,267 @@ async function main() {
         folABody.events.some((e: any) => e.id === evUpdated) &&
         folABody.events.some((e: any) => e.id === evOldFollowed),
       'Seguindo User A retorna acontecimentos dos temas e entidades seguidos'
+    );
+
+    // Paginação por cursor (Explorar e Home): página 1 -> página 2 sem duplicatas + cursor inválido resiliente
+    const p1Res = createMockRes();
+    await eventsHandler(createMockReq({ url: '/api/proxy/events?mode=explore&sort=recent&limit=6' }), p1Res);
+    const p1Body = p1Res.json();
+    const p2Res = createMockRes();
+    await eventsHandler(
+      createMockReq({
+        url: `/api/proxy/events?mode=explore&sort=recent&limit=6&cursor=${encodeURIComponent(p1Body?.nextCursor || '')}`,
+      }),
+      p2Res
+    );
+    const p2Body = p2Res.json();
+    const p1Ids = new Set((p1Body?.events || []).map((e: any) => e.id));
+    const p2Ids = (p2Body?.events || []).map((e: any) => e.id);
+    const hasOverlap = p2Ids.some((id: string) => p1Ids.has(id));
+    assert(
+      Boolean(p1Body?.nextCursor) && p2Res.statusCode === 200 && p2Ids.length === 6 && !hasOverlap,
+      'Paginação por cursor entrega página 2 sem duplicatas nem buracos'
+    );
+
+    const invalidCurRes = createMockRes();
+    await eventsHandler(
+      createMockReq({ url: '/api/proxy/events?mode=explore&sort=recent&limit=5&cursor=not-a-valid-cursor-$$$' }),
+      invalidCurRes
+    );
+    assert(
+      invalidCurRes.statusCode === 200 && invalidCurRes.json()?.events?.length === 5,
+      'Cursor inválido faz fallback seguro para primeira página (HTTP 200)'
+    );
+
+    const changedFilterRes = createMockRes();
+    await eventsHandler(
+      createMockReq({ url: '/api/proxy/events?mode=explore&topic=energia&limit=5' }),
+      changedFilterRes
+    );
+    assert(
+      changedFilterRes.statusCode === 200 &&
+        changedFilterRes.json()?.events?.every((e: any) =>
+          (e.topics || []).some((t: any) => t.slug === 'energia')
+        ),
+      'Troca de filtro reinicia seleção coerente sem reaproveitar estado anterior'
+    );
+
+    // Cold-start vs usuário com sinais (User B sem follows vs User A com follows)
+    const homeBRes = createMockRes();
+    await eventsHandler(
+      createMockReq({ url: '/api/proxy/events?mode=home&limit=10', headers: { authorization: 'Bearer token-user-b' } }),
+      homeBRes
+    );
+    const homeBBody = homeBRes.json();
+    assert(
+      homeBRes.statusCode === 200 &&
+        homeBBody?.coldStart === true &&
+        homeBBody?.events?.some((e: any) => e.id === evHiddenA),
+      'Cold-start de User B funciona sem mistura de ocultação/sinais de User A'
+    );
+
+    // Compatibilidade userService: follow/unfollow persistidos, onboarding COMPLETED e sessão expirada
+    const mockFollowRows = {
+      user_entity_follows: [{ user_id: userA, entity_id: entPetrobras }],
+      user_topic_follows: [{ user_id: userA, topic_id: topicIds[0] }],
+      user_source_follows: [] as Array<{ user_id: string; source_id: string }>,
+    };
+    const makeUserClient = (opts?: { expired?: boolean }) => ({
+      auth: {
+        getSession: async () =>
+          opts?.expired
+            ? { data: { session: null }, error: { message: 'JWT expired' } }
+            : { data: { session: { access_token: 'tok-a', expires_at: Math.floor(Date.now() / 1000) + 3600, user: { id: userA } } }, error: null },
+        refreshSession: async () => ({ data: { session: null }, error: { message: 'refresh_token invalid' } }),
+      },
+      from: (table: string) => {
+        const filters: Record<string, any> = {};
+        const chain: any = {
+          select: () => chain,
+          eq: (col: string, val: any) => {
+            filters[col] = val;
+            return chain;
+          },
+          maybeSingle: async () => {
+            if (table === 'profiles') {
+              return {
+                data: {
+                  id: userA,
+                  user_id: userA,
+                  onboarding_status: 'COMPLETED',
+                  onboarding_step: 7,
+                  onboarding_completed_at: '2026-12-01T00:00:00Z',
+                  onboarding_data: { themes: ['Economia'] },
+                },
+                error: null,
+              };
+            }
+            return { data: null, error: null };
+          },
+          upsert: async (payload: any) => {
+            if (table === 'user_entity_follows' || table === 'user_topic_follows' || table === 'user_source_follows') {
+              const list = mockFollowRows[table] as any[];
+              const keyCol = table === 'user_entity_follows' ? 'entity_id' : table === 'user_topic_follows' ? 'topic_id' : 'source_id';
+              if (!list.some((r) => r.user_id === payload.user_id && r[keyCol] === payload[keyCol])) {
+                list.push(payload);
+              }
+            }
+            return { error: null };
+          },
+          delete: () => {
+            const delFilters: Record<string, any> = {};
+            const delChain: any = {
+              eq: (col: string, val: any) => {
+                delFilters[col] = val;
+                return delChain;
+              },
+              then: (resolve: any) => {
+                if (table === 'user_entity_follows' || table === 'user_topic_follows' || table === 'user_source_follows') {
+                  const keyCol = table === 'user_entity_follows' ? 'entity_id' : table === 'user_topic_follows' ? 'topic_id' : 'source_id';
+                  mockFollowRows[table] = (mockFollowRows[table] as any[]).filter(
+                    (r) => !(r.user_id === delFilters.user_id && r[keyCol] === delFilters[keyCol])
+                  );
+                }
+                return resolve({ error: null });
+              },
+            };
+            return delChain;
+          },
+          then: (resolve: any) => {
+            if (table === 'user_entity_follows' || table === 'user_topic_follows' || table === 'user_source_follows') {
+              const rows = (mockFollowRows[table] as any[]).filter((r) => !filters.user_id || r.user_id === filters.user_id);
+              return resolve({ data: rows, error: null });
+            }
+            return resolve({ data: [], error: null });
+          },
+        };
+        return chain;
+      },
+    });
+
+    setTestUserServiceClient({ client: makeUserClient(), configured: true });
+    const followedAfterFollow = await userService.toggleFollowSource(userA, srcValor, false);
+    const sourceFollowList = await userService.getFollowedSourceIds(userA);
+    const followedAfterUnfollow = await userService.toggleFollowSource(userA, srcValor, true);
+    const onboardingState = await userService.getOnboardingState(userA);
+    assert(
+      followedAfterFollow === true &&
+        sourceFollowList.includes(srcValor) &&
+        followedAfterUnfollow === false &&
+        onboardingState.status === 'COMPLETED',
+      'userService persiste follow/unfollow de fonte e mantém onboarding COMPLETED'
+    );
+
+    const expiredClient = makeUserClient({ expired: true });
+    const expiredSessionCheck = await userService.ensureAuthenticatedSession(expiredClient, userA);
+    assert(
+      expiredSessionCheck.ok === false && expiredSessionCheck.sessionExpired === true,
+      'userService.ensureAuthenticatedSession detecta sessão expirada explicitamente'
+    );
+    setTestUserServiceClient(null);
+
+    // Compatibilidade Briefing Engine: respeita user_hidden_events sem regressão
+    const sbBriefingClient = {
+      from: (table: string) => {
+        const filters: Record<string, any> = {};
+        const chain: any = {
+          select: () => chain,
+          eq: (col: string, val: any) => {
+            filters[col] = val;
+            return chain;
+          },
+          gte: () => chain,
+          order: () => chain,
+          limit: () => chain,
+          in: () => chain,
+          then: (resolve: any) => {
+            if (table === 'user_hidden_events') {
+              return resolve({ data: [{ event_id: evHiddenA }], error: null });
+            }
+            if (table === 'events') {
+              return resolve({
+                data: [
+                  {
+                    id: evHiddenA,
+                    title: 'Movimentação portuária registra recorde sazonal',
+                    summary: 'Ocultado pelo usuário',
+                    relevance_score: 99,
+                    published_at: new Date().toISOString(),
+                    updated_at: new Date().toISOString(),
+                    status: 'CONFIRMED',
+                  },
+                  {
+                    id: evPetrobras,
+                    title: 'Plano de investimentos offshore recebe aval técnico',
+                    summary: 'Acontecimento ativo',
+                    relevance_score: 90,
+                    published_at: new Date().toISOString(),
+                    updated_at: new Date().toISOString(),
+                    status: 'CONFIRMED',
+                  },
+                ],
+                error: null,
+              });
+            }
+            return resolve({ data: [], error: null });
+          },
+        };
+        return chain;
+      },
+    };
+    setBriefingEngineTestDeps({ getServerSupabase: () => sbBriefingClient as any });
+    const briefingSelected = await briefingEngine.selectEventsForUser(userA, { limit: 6 });
+    setBriefingEngineTestDeps(null);
+    assert(
+      briefingSelected.some((e) => e.id === evPetrobras) &&
+        !briefingSelected.some((e) => e.id === evHiddenA),
+      'briefingEngine.selectEventsForUser mantém compatibilidade e exclui eventos ocultados em user_hidden_events'
+    );
+
+    // Isolamento real RLS em PostgreSQL (role authenticated + request.jwt.claim.sub)
+    await db.exec(`
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          CREATE ROLE authenticated NOLOGIN;
+        END IF;
+      END $$;
+      GRANT USAGE ON SCHEMA public TO authenticated;
+      GRANT SELECT, INSERT, DELETE ON public.user_viewed_events, public.user_hidden_events, public.user_entity_follows TO authenticated;
+      ALTER TABLE public.user_viewed_events ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.user_hidden_events ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.user_entity_follows ENABLE ROW LEVEL SECURITY;
+      DROP POLICY IF EXISTS rls_v271_viewed ON public.user_viewed_events;
+      CREATE POLICY rls_v271_viewed ON public.user_viewed_events FOR ALL TO authenticated
+        USING (user_id::text = current_setting('request.jwt.claim.sub', true))
+        WITH CHECK (user_id::text = current_setting('request.jwt.claim.sub', true));
+      DROP POLICY IF EXISTS rls_v271_hidden ON public.user_hidden_events;
+      CREATE POLICY rls_v271_hidden ON public.user_hidden_events FOR ALL TO authenticated
+        USING (user_id::text = current_setting('request.jwt.claim.sub', true))
+        WITH CHECK (user_id::text = current_setting('request.jwt.claim.sub', true));
+      DROP POLICY IF EXISTS rls_v271_follows ON public.user_entity_follows;
+      CREATE POLICY rls_v271_follows ON public.user_entity_follows FOR ALL TO authenticated
+        USING (user_id::text = current_setting('request.jwt.claim.sub', true))
+        WITH CHECK (user_id::text = current_setting('request.jwt.claim.sub', true));
+    `);
+    await db.exec('BEGIN');
+    await db.exec('SET LOCAL ROLE authenticated');
+    await db.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [userB]);
+    const rlsViewedLeak = await db.query(`SELECT event_id FROM public.user_viewed_events WHERE user_id = $1`, [userA]);
+    const rlsHiddenLeak = await db.query(`SELECT event_id FROM public.user_hidden_events WHERE user_id = $1`, [userA]);
+    const rlsFollowLeak = await db.query(`SELECT entity_id FROM public.user_entity_follows WHERE user_id = $1`, [userA]);
+    let rlsInsertBlocked = false;
+    try {
+      await db.query(`INSERT INTO public.user_hidden_events (user_id, event_id) VALUES ($1, $2)`, [userA, evValorSource]);
+    } catch {
+      rlsInsertBlocked = true;
+    }
+    await db.exec('ROLLBACK');
+    assert(
+      rlsViewedLeak.rows.length === 0 &&
+        rlsHiddenLeak.rows.length === 0 &&
+        rlsFollowLeak.rows.length === 0 &&
+        rlsInsertBlocked,
+      'RLS multiusuário impede User B de ler ou gravar leituras, ocultações e follows de User A'
     );
 
     // ---------------------------------------------------------------------------
